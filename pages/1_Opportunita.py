@@ -500,6 +500,29 @@ def render_result(r: dict):
             list_rows([(f"{name}: {value}", note, None) for name, value, note in rows])
 
 
+# ── Testo da incollare in Claude (skill analisi-opportunita) ─────────────────
+def claude_brief(selected) -> str:
+    """Elenco dei Setup validi in un formato che la skill di Claude legge direttamente."""
+    valid = [r for r in selected if r["verdict"] == "valido"]
+    today = pd.Timestamp.today().strftime("%d/%m/%Y")
+    lines = [
+        f"Analizza queste opportunità di Stock Viewer (ricerca del {today}) con la skill analisi-opportunita.",
+        "",
+        "| Titolo | Nome | Punteggio | Entrata | Stop | Target | Netto % | Tempo | R/R | Settore | Avvisi del modello |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in valid:
+        p, lab = r["plan"], r.get("labels") or {}
+        cur = r.get("currency") or ""
+        notes = "; ".join(w for w in (r.get("warnings") or []) if "bilanci" not in w) or "—"
+        name = (r.get("name") or "").replace("|", "/")
+        lines.append(
+            f"| {r['ticker']} | {name} | {r['composite']:.0f} | {p['entry']:,.2f} {cur} | {p['stop']:,.2f} | "
+            f"{p['target']:,.2f} | {p['net_pct']:+.2f}% | {months_text(p)} | {p['rr']:.1f} | "
+            f"{lab.get('sector') or 'n.d.'} | {notes.replace('|', '/')} |")
+    return "\n".join(lines)
+
+
 # ── Selezione dei mercati (pillole) ──────────────────────────────────────────
 def _set_state(key, value):
     st.session_state[key] = value
@@ -683,6 +706,17 @@ elif view == "Cerca":
                     "Stop": lambda v: f"{v:,.2f}", "Target": lambda v: f"{v:,.2f}",
                     "Netto %": lambda v: f"{v:+.2f}%", "R/R": lambda v: f"{v:.1f}"},
                     colors={"Netto %": lambda v: GREEN if v > 0 else RED})
+
+            n_valid = sum(1 for r in selected if r["verdict"] == "valido")
+            if n_valid:
+                section("Analisi con Claude",
+                        f"Copia l'elenco dei {n_valid} setup validi e incollalo in Claude: la skill "
+                        "«analisi-opportunita» filtra, cerca notizie e prossimi conti e ti dà una classifica.")
+                with st.expander("Mostra il testo da copiare"):
+                    footnote("Tocca l'icona di copia in alto a destra del riquadro.")
+                    st.code(claude_brief(selected), language=None, wrap_lines=True)
+                st.link_button("Apri Claude", "https://claude.ai/new", icon=":material/open_in_new:",
+                               width="stretch")
 
             section("Dettaglio")
             options = [f"{r['ticker']} — {r['name']}" for r in selected]

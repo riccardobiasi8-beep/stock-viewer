@@ -12,7 +12,8 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-from backtest import breakdown, regime_frame, run_backtest, score_bucket, summarize
+from backtest import (LAB_VARIANTS, breakdown, lab_report, regime_frame, run_backtest, run_lab,
+                      score_bucket, summarize)
 from data_sources import enrich_info, fundamentals_from_statements
 from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze, canonical_sector,
                          guess_currency, looks_like_fund,
@@ -783,19 +784,85 @@ def render_backtest(bt: dict):
              "il regime fiscale del tuo conto). Fondamentali e sentiment non sono verificabili sul passato.")
 
 
+def render_lab(lab: dict):
+    rep = lab["report"]
+    rows = {r["name"]: r for r in rep["rows"]}
+    if not rows or rep["split"] is None:
+        st.info("Nessuna operazione simulata: prova con più mercati.")
+        return
+    split = pd.Timestamp(rep["split"]).strftime("%m/%Y")
+    section("Risultati del laboratorio",
+            f"{lab['n_tickers']} titoli · prova: fino a {split} · verifica: da {split} in poi")
+
+    best, current = rep["best"], rows.get("Regole attuali")
+    cur_b = current["b"] if current else {"extra": None, "n": 0}
+    if best is None:
+        verdict, color = "Troppo poche operazioni per un confronto affidabile: prova con più mercati.", ORANGE
+    elif best == "Regole attuali":
+        verdict, color = ("Nessuna variante ha fatto meglio delle regole attuali nel periodo di prova: "
+                          "le regole di stop non sono il problema principale."), ORANGE
+    else:
+        b = rows[best]["b"]
+        better = b["extra"] is not None and cur_b["extra"] is not None and b["extra"] > cur_b["extra"]
+        if better and b["extra"] > 0:
+            verdict, color = (f"«{best}» è la migliore nel periodo di prova e si conferma nella verifica: "
+                              f"{b['extra']:+.2f} punti contro l'indice, rispetto a {cur_b['extra']:+.2f} delle "
+                              "regole attuali. È la candidata da adottare."), GREEN
+        elif better:
+            verdict, color = (f"«{best}» migliora le regole attuali anche nella verifica "
+                              f"({b['extra']:+.2f} contro {cur_b['extra']:+.2f} punti), ma non batte ancora l'indice: "
+                              "è un passo nella direzione giusta, non un modello pronto."), ORANGE
+        else:
+            verdict, color = (f"«{best}» era la migliore nel periodo di prova ma non si conferma nella verifica: "
+                              "probabilmente era un caso. Meglio non adottarla."), RED
+        if b["n"] < 100:
+            verdict += f" Attenzione: nella verifica ci sono solo {b['n']} operazioni."
+    st.markdown(f"<div class='ios-callout' style='border-left-color:{color}'>{esc(verdict)}</div>",
+                unsafe_allow_html=True)
+
+    notes = {v["name"]: v["note"] for v in LAB_VARIANTS}
+    table = pd.DataFrame([{
+        "Variante": ("★ " if r["name"] == best else "") + r["name"],
+        "Prova": r["a"]["extra"], "Verifica": r["b"]["extra"], "Operazioni": r["b"]["n"],
+        "Target": r["b"]["target"], "Stop": r["b"]["stop"], "Netto": r["b"]["netto"],
+    } for r in rep["rows"]])
+    signed = lambda v: f"{v:+.2f}"
+    pct0 = lambda v: f"{v:.0f}%"
+    sign_color = lambda v: GREEN if v > 0 else RED
+    html_table(table,
+               formats={"Prova": signed, "Verifica": signed, "Operazioni": lambda v: f"{v:.0f}",
+                        "Target": pct0, "Stop": pct0, "Netto": lambda v: f"{v:+.2f}%"},
+               colors={"Prova": sign_color, "Verifica": sign_color, "Netto": sign_color})
+    footnote("Prova e Verifica = punti guadagnati in più (o in meno) rispetto all'indice negli stessi giorni, in media "
+             "per operazione, nei due periodi. Le altre colonne si riferiscono al periodo di verifica. "
+             "★ = variante scelta sul periodo di prova.")
+    section("Cosa prova ogni variante")
+    list_rows([(v["name"], v["note"], None) for v in LAB_VARIANTS])
+
+
 if view == "Backtest":
     with st.container(border=True, key="bt_box"):
         footnote("Il modello rigioca le sue regole sul passato, con i soli dati disponibili in ogni data, e segue "
                  "ogni operazione fino a target, stop o uscita a tempo.")
+        mode = segmented("Tipo", ["Modello attuale", "Laboratorio regole"], "Modello attuale", "bt_mode")
+        if mode == "Laboratorio regole":
+            footnote("Prova " + str(len(LAB_VARIANTS)) + " versioni delle regole sugli stessi titoli e nelle stesse "
+                     "date. La migliore si sceglie sui primi 18 mesi e si verifica sugli ultimi 18, che nella "
+                     "scelta non vengono usati: così si distingue un miglioramento vero da un caso fortunato.")
         bt_eu, bt_us, bt_approx = market_picker("bt", ["Milano"], [])
         c1, c2 = st.columns(2)
         with c1:
-            period = segmented("Periodo", ["1 anno", "2 anni", "3 anni"], "2 anni", "bt_period")
+            if mode == "Laboratorio regole":
+                period = "3 anni"
+                st.markdown("<div class='ios-footnote' style='margin-top:26px'>Periodo: ultimi 3 anni</div>",
+                            unsafe_allow_html=True)
+            else:
+                period = segmented("Periodo", ["1 anno", "2 anni", "3 anni"], "2 anni", "bt_period")
         with c2:
             frequency = segmented("Controlli", ["Ogni mese", "Ogni 2 settimane"], "Ogni mese", "bt_freq")
         footnote(f"Circa {bt_approx} titoli" + (" · può richiedere diversi minuti" if bt_approx > 300 else ""))
-        run_bt = st.button("Avvia backtest", type="primary", key="bt_run", width="stretch",
-                           disabled=not (bt_eu or bt_us))
+        run_bt = st.button("Avvia laboratorio" if mode == "Laboratorio regole" else "Avvia backtest",
+                           type="primary", key="bt_run", width="stretch", disabled=not (bt_eu or bt_us))
 
     if run_bt:
         bt_years = int(period.split()[0])
@@ -833,14 +900,23 @@ if view == "Backtest":
             sector_states = {e: regime_frame(h) for e, h in etf_hists.items()
                              if h is not None and not h.empty and h["Close"].dropna().shape[0] >= 221}
 
-            trades, counts = run_backtest(
-                hists, market_of, sector_of, market_states, sector_states, years=bt_years, step_days=bt_step,
-                on_progress=lambda k, n: progress.progress(0.5 + 0.5 * k / n, text=f"Simulo le operazioni: {k} di {n} titoli"))
+            step = lambda k, n: progress.progress(0.5 + 0.5 * k / n, text=f"Simulo le operazioni: {k} di {n} titoli")
+            if mode == "Laboratorio regole":
+                lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
+                              years=bt_years, step_days=bt_step, on_progress=step)
+                st.session_state["lab"] = {"report": lab_report(lab), "n_tickers": len(hists)}
+            else:
+                trades, counts = run_backtest(
+                    hists, market_of, sector_of, market_states, sector_states, years=bt_years, step_days=bt_step,
+                    on_progress=step)
+                st.session_state["bt"] = {"trades": trades, "counts": counts, "years": bt_years,
+                                          "n_tickers": len(hists),
+                                          "sector_coverage": sum(1 for t in hists if sector_of.get(t) in sector_states)}
             progress.empty()
-            st.session_state["bt"] = {"trades": trades, "counts": counts, "years": bt_years,
-                                      "n_tickers": len(hists),
-                                      "sector_coverage": sum(1 for t in hists if sector_of.get(t) in sector_states)}
-    if st.session_state.get("bt"):
+    if mode == "Laboratorio regole":
+        if st.session_state.get("lab"):
+            render_lab(st.session_state["lab"])
+    elif st.session_state.get("bt"):
         render_backtest(st.session_state["bt"])
 
 st.markdown("<div class='ios-caption' style='margin-top:36px;text-align:center'>"

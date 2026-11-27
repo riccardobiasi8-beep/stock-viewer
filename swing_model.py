@@ -671,7 +671,13 @@ def chart_layer(ind: dict) -> dict:
 # ══════════════════════════════════════════════════════════════════════════════
 # LIVELLO 4 — PIANO DI ENTRATA E USCITA
 # ══════════════════════════════════════════════════════════════════════════════
-def trade_plan(ind: dict, info: dict, today: pd.Timestamp) -> dict:
+DEFAULT_PLAN_PARAMS = {"stop_mult": ATR_STOP_MULT, "stop_min": STOP_MIN_PCT,
+                       "stop_max": STOP_MAX_PCT, "min_rr": MIN_RR}
+
+
+def trade_plan(ind: dict, info: dict, today: pd.Timestamp, params: dict | None = None) -> dict:
+    """params (facoltativo) cambia le regole di stop e il rapporto minimo: serve al laboratorio."""
+    p = DEFAULT_PLAN_PARAMS | (params or {})
     out = {"exclusions": [], "warnings": []}
     price, ma20, atr = ind["price"], ind["ma20"], ind["atr"]
     base_high, base_low = ind["base_high"], ind["base_low"]
@@ -686,10 +692,10 @@ def trade_plan(ind: dict, info: dict, today: pd.Timestamp) -> dict:
     else:
         setup, order, entry = "Entrata ora", "Ordine al mercato", price
 
-    # Stop: 2 × ATR sotto l'entrata, ma tra il -5% e il -10%
-    stop = entry - ATR_STOP_MULT * atr
-    stop = max(stop, entry * (1 - STOP_MAX_PCT))
-    stop = min(stop, entry * (1 - STOP_MIN_PCT))
+    # Stop: N × ATR sotto l'entrata, entro una distanza minima e massima (oggi 2 × ATR, tra -5% e -10%)
+    stop = entry - p["stop_mult"] * atr
+    stop = max(stop, entry * (1 - p["stop_max"]))
+    stop = min(stop, entry * (1 - p["stop_min"]))
 
     # Target tecnico: ampiezza della base proiettata, o resistenza a 52 settimane
     target = base_high + (base_high - base_low)
@@ -736,9 +742,9 @@ def trade_plan(ind: dict, info: dict, today: pd.Timestamp) -> dict:
             days_central = min(days_central, HORIZON_MAX_DAYS * 4)
             days_low, days_high = days_central * 0.7, days_central * 1.5
 
-    if rr < MIN_RR:
+    if rr < p["min_rr"]:
         out["exclusions"].append(
-            f"Rendimento/rischio {rr:.1f} sotto il minimo di {MIN_RR:.0f}")
+            f"Rendimento/rischio {rr:.1f} sotto il minimo di {p['min_rr']:g}")
 
     time_stop_date = None
     if days_high is not None:

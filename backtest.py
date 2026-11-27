@@ -120,8 +120,8 @@ def _state_at(states: pd.DataFrame | None, date) -> dict | None:
 REGIME_SCORE = {"rialzista": 100, "neutro": 50, "ribassista": 0}
 
 
-def evaluate(ticker: str, frame: pd.DataFrame, i: int, date, market, sector) -> dict | None:
-    """Stesse regole del modello (senza fondamentali e sentiment) con i dati fino al giorno i."""
+def evaluate_base(ticker: str, frame: pd.DataFrame, i: int, market, sector) -> dict | None:
+    """Parte del segnale che non dipende dalle regole di stop: grafico, trend di mercato e di settore."""
     ind = ind_at(frame, i)
     if ind is None:
         return None
@@ -143,20 +143,28 @@ def evaluate(ticker: str, frame: pd.DataFrame, i: int, date, market, sector) -> 
         sector_score = (0.6 * REGIME_SCORE[sector["regime"]]
                         + 0.4 * _clamp(50 + (ind["ret_63"] - sector["ret_63"]) * 2.5))
 
-    plan = trade_plan(ind, {}, pd.Timestamp(date))
-    exclusions += plan["exclusions"]
-
     scores = {"trend": trend_score, "sector": sector_score, "chart": chart["score"]}
     weights = {k: WEIGHTS[k] for k in BT_LAYERS if scores[k] is not None}
     if not weights:
         return None
-    composite = sum(scores[k] * w for k, w in weights.items()) / sum(weights.values())
     return {
-        "composite": composite, "plan": plan, "exclusions": exclusions,
+        "ind": ind, "exclusions": exclusions,
+        "composite": sum(scores[k] * w for k, w in weights.items()) / sum(weights.values()),
         "stage": chart["stage"]["code"] if chart["stage"] else None,
         "market_regime": market["regime"] if market else None,
         "sector_regime": sector["regime"] if sector else None,
     }
+
+
+def evaluate(ticker: str, frame: pd.DataFrame, i: int, date, market, sector,
+             params: dict | None = None, base: dict | None = None) -> dict | None:
+    """Stesse regole del modello (senza fondamentali e sentiment) con i dati fino al giorno i."""
+    base = base or evaluate_base(ticker, frame, i, market, sector)
+    if base is None:
+        return None
+    plan = trade_plan(base["ind"], {}, pd.Timestamp(date), params)
+    return {k: v for k, v in base.items() if k != "ind"} | {
+        "plan": plan, "exclusions": base["exclusions"] + plan["exclusions"]}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -223,6 +231,27 @@ def snapshot_dates(end, years: float, step_days: int):
     return list(pd.bdate_range(start, end, freq=f"{step_days}B"))
 
 
+def _index_return(states, fill_date, exit_date):
+    if states is None or states.empty:
+        return None
+    b = states["close"]
+    p0 = b.iloc[b.index.searchsorted(fill_date, side="right") - 1]
+    p1 = b.iloc[b.index.searchsorted(exit_date, side="right") - 1]
+    return (p1 / p0 - 1) * 100
+
+
+def _trade_row(ticker, frame, i, signal, result, bench_ret):
+    return {
+        "ticker": ticker, "signal_date": frame.index[i],
+        **{k: v for k, v in result.items() if k not in ("filled", "exit_index")},
+        "score": signal["composite"], "stage": signal["stage"],
+        "market_regime": signal["market_regime"], "sector_regime": signal["sector_regime"] or "n.d.",
+        "order": signal["plan"]["order"], "planned_gross_pct": signal["plan"]["gross_pct"],
+        "index_pct": bench_ret,
+        "excess_pct": (result["gross_pct"] - bench_ret) if bench_ret is not None else None,
+    }
+
+
 def run_backtest(histories: dict, market_of: dict, sector_of: dict, market_states: dict,
                  sector_states: dict, years: float = 2, step_days: int = 21,
                  min_score: float = VALID_THRESHOLD, on_progress=None) -> tuple[pd.DataFrame, dict]:
@@ -268,23 +297,117 @@ def run_backtest(histories: dict, market_of: dict, sector_of: dict, market_state
                 counts["non_eseguiti"] += 1
                 continue
             busy_until = result["exit_index"]
-            bench = market_states_t
-            bench_ret = None
-            if bench is not None and not bench.empty:
-                b = bench["close"]
-                p0 = b.iloc[b.index.searchsorted(result["fill_date"], side="right") - 1]
-                p1 = b.iloc[b.index.searchsorted(result["exit_date"], side="right") - 1]
-                bench_ret = (p1 / p0 - 1) * 100
-            trades.append({
-                "ticker": ticker, "signal_date": frame.index[i], **{k: v for k, v in result.items()
-                                                                    if k not in ("filled", "exit_index")},
-                "score": signal["composite"], "stage": signal["stage"],
-                "market_regime": signal["market_regime"], "sector_regime": signal["sector_regime"] or "n.d.",
-                "order": signal["plan"]["order"], "planned_gross_pct": signal["plan"]["gross_pct"],
-                "index_pct": bench_ret,
-                "excess_pct": (result["gross_pct"] - bench_ret) if bench_ret is not None else None,
-            })
+            bench_ret = _index_return(market_states_t, result["fill_date"], result["exit_date"])
+            trades.append(_trade_row(ticker, frame, i, signal, result, bench_ret))
     return pd.DataFrame(trades), counts
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LABORATORIO — stesse date e stessi titoli, regole diverse
+# ══════════════════════════════════════════════════════════════════════════════
+LAB_VARIANTS = [
+    {"name": "Regole attuali", "note": "Stop 2×ATR tra -5% e -10%, R/R minimo 2", "params": {}},
+    {"name": "Stop più largo", "note": "Stop 2,5×ATR tra -6% e -12%",
+     "params": {"stop_mult": 2.5, "stop_min": 0.06, "stop_max": 0.12}},
+    {"name": "Stop molto largo", "note": "Stop 3×ATR tra -8% e -15%",
+     "params": {"stop_mult": 3.0, "stop_min": 0.08, "stop_max": 0.15}},
+    {"name": "R/R minimo 2,5", "note": "Solo piani con guadagno ≥ 2,5 volte il rischio",
+     "params": {"min_rr": 2.5}},
+    {"name": "Solo su rottura", "note": "Entra solo quando il prezzo supera la resistenza",
+     "params": {}, "orders": {"Ordine stop di acquisto"}},
+    {"name": "Punteggio ≥ 75", "note": "Solo i segnali con punteggio alto", "params": {}, "min_score": 75},
+    {"name": "Stop largo + R/R 1,5", "note": "Stop 2,5×ATR tra -6% e -12%, R/R minimo 1,5",
+     "params": {"stop_mult": 2.5, "stop_min": 0.06, "stop_max": 0.12, "min_rr": 1.5}},
+    {"name": "Stop molto largo + R/R 1,2", "note": "Stop 3×ATR tra -8% e -15%, R/R minimo 1,2",
+     "params": {"stop_mult": 3.0, "stop_min": 0.08, "stop_max": 0.15, "min_rr": 1.2}},
+]
+
+
+def run_lab(histories: dict, market_of: dict, sector_of: dict, market_states: dict, sector_states: dict,
+            variants=LAB_VARIANTS, years: float = 3, step_days: int = 10,
+            on_progress=None) -> dict:
+    """
+    Per ogni variante restituisce le operazioni simulate, sugli stessi titoli e nelle stesse date.
+    Grafico e trend si calcolano una volta sola per data; cambia solo il piano (stop, R/R, entrata).
+    """
+    last_dates = [_naive_index(h.index)[-1] for h in histories.values() if h is not None and not h.empty]
+    out = {v["name"]: [] for v in variants}
+    if not last_dates:
+        return {k: pd.DataFrame() for k in out}
+    dates = snapshot_dates(max(last_dates), years, step_days)
+
+    tickers = list(histories)
+    for k, ticker in enumerate(tickers, start=1):
+        if on_progress:
+            on_progress(k, len(tickers))
+        frame = indicator_frame(histories[ticker])
+        if frame is None:
+            continue
+        m_states = market_states.get(market_of.get(ticker))
+        s_states = sector_states.get(sector_of.get(ticker)) if sector_of.get(ticker) else None
+        base_cache = {}
+        for v in variants:
+            busy_until = -1
+            min_score = v.get("min_score", VALID_THRESHOLD)
+            for date in dates:
+                i = frame.index.searchsorted(date, side="right") - 1
+                if i < MIN_HISTORY - 1 or i <= busy_until or i >= len(frame) - 1:
+                    continue
+                try:
+                    if i not in base_cache:
+                        base_cache[i] = evaluate_base(ticker, frame, i,
+                                                      _state_at(m_states, frame.index[i]),
+                                                      _state_at(s_states, frame.index[i]))
+                    base = base_cache[i]
+                    if base is None or base["exclusions"] or base["composite"] < min_score:
+                        continue
+                    signal = evaluate(ticker, frame, i, frame.index[i], None, None, v["params"], base)
+                    if signal["exclusions"]:
+                        continue
+                    if v.get("orders") and signal["plan"]["order"] not in v["orders"]:
+                        continue
+                    result = simulate(frame, i, signal["plan"])
+                except Exception as e:
+                    print(f"[Laboratorio] {ticker} {frame.index[i].date()}: {type(e).__name__}: {str(e)[:80]}")
+                    continue
+                if not result["filled"]:
+                    continue
+                busy_until = result["exit_index"]
+                bench_ret = _index_return(m_states, result["fill_date"], result["exit_date"])
+                out[v["name"]].append(_trade_row(ticker, frame, i, signal, result, bench_ret))
+    return {name: pd.DataFrame(rows) for name, rows in out.items()}
+
+
+def _period_stats(trades: pd.DataFrame) -> dict:
+    closed = trades[trades["outcome"] != "in corso"] if not trades.empty else trades
+    if closed.empty:
+        return {"n": 0, "target": None, "stop": None, "netto": None, "extra": None}
+    return {
+        "n": len(closed),
+        "target": (closed["outcome"] == "target").mean() * 100,
+        "stop": (closed["outcome"] == "stop").mean() * 100,
+        "netto": net_of_tax(closed["gross_pct"].mean()),
+        "extra": closed["excess_pct"].dropna().mean() if closed["excess_pct"].notna().any() else None,
+    }
+
+
+def lab_report(results: dict, min_trades: int = 100) -> dict:
+    """
+    Divide il periodo a metà: la variante migliore si sceglie sulla prima metà (periodo di prova)
+    e si giudica sulla seconda (periodo di verifica), che nella scelta non è stata usata.
+    """
+    all_dates = pd.concat([t["signal_date"] for t in results.values() if not t.empty], ignore_index=True)
+    if all_dates.empty:
+        return {"rows": [], "split": None, "best": None}
+    split = all_dates.min() + (all_dates.max() - all_dates.min()) / 2
+    rows = []
+    for name, trades in results.items():
+        first = trades[trades["signal_date"] < split] if not trades.empty else trades
+        second = trades[trades["signal_date"] >= split] if not trades.empty else trades
+        rows.append({"name": name, "a": _period_stats(first), "b": _period_stats(second)})
+    candidates = [r for r in rows if r["a"]["n"] >= min_trades and r["a"]["extra"] is not None]
+    best = max(candidates, key=lambda r: r["a"]["extra"])["name"] if candidates else None
+    return {"rows": rows, "split": split, "best": best}
 
 
 def net_of_tax(mean_gross: float) -> float:

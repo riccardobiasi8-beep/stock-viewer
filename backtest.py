@@ -198,12 +198,20 @@ def simulate(frame: pd.DataFrame, i: int, plan: dict, fill_window: int = FILL_WI
         return {"filled": False, "reason": "ordine non eseguito"}
 
     max_days = min(int(plan.get("days_high") or HORIZON_MAX_DAYS), HORIZON_MAX_DAYS)
+    trail = plan.get("trail_mult")
+    atr = frame["atr"].to_numpy() if trail else None
+    initial_stop, highest = stop, None
     exit_j, exit_price, outcome = n - 1, c[n - 1], "in corso"
     for j in range(fill_j, n):
         first_day = j == fill_j
+        if trail and not first_day:
+            # Stop mobile: sale con il massimo di chiusura, mai scende. Calcolato con i dati fino a ieri.
+            highest = max(highest or c[j - 1], c[j - 1])
+            stop = max(stop, highest - trail * atr[j - 1])
         if l[j] <= stop:
             exit_price = min(o[j], stop) if (not first_day or plan["order"] == "Ordine al mercato") else stop
-            exit_j, outcome = j, "stop"
+            exit_j = j
+            outcome = "stop mobile" if trail and stop > initial_stop else "stop"
             break
         if h[j] >= target:
             exit_price = max(o[j], target) if not first_day else target
@@ -320,6 +328,12 @@ LAB_VARIANTS = [
      "params": {"stop_mult": 2.5, "stop_min": 0.06, "stop_max": 0.12, "min_rr": 1.5}},
     {"name": "Stop molto largo + R/R 1,2", "note": "Stop 3×ATR tra -8% e -15%, R/R minimo 1,2",
      "params": {"stop_mult": 3.0, "stop_min": 0.08, "stop_max": 0.15, "min_rr": 1.2}},
+    {"name": "Stop mobile 2,5×ATR", "note": "Niente target: si tiene finché sale, stop che segue il prezzo "
+     "a 2,5×ATR dal massimo (uscita al massimo dopo 6 mesi)",
+     "params": {"stop_mult": 2.5, "stop_min": 0.06, "stop_max": 0.12, "min_rr": 1.5}, "trail_mult": 2.5},
+    {"name": "Stop mobile 3×ATR", "note": "Niente target: si tiene finché sale, stop che segue il prezzo "
+     "a 3×ATR dal massimo (uscita al massimo dopo 6 mesi)",
+     "params": {"stop_mult": 3.0, "stop_min": 0.08, "stop_max": 0.15, "min_rr": 1.2}, "trail_mult": 3.0},
 ]
 
 
@@ -366,7 +380,12 @@ def run_lab(histories: dict, market_of: dict, sector_of: dict, market_states: di
                         continue
                     if v.get("orders") and signal["plan"]["order"] not in v["orders"]:
                         continue
-                    result = simulate(frame, i, signal["plan"])
+                    plan = signal["plan"]
+                    if v.get("trail_mult"):
+                        plan = plan | {"target": float("inf"), "trail_mult": v["trail_mult"],
+                                       "days_high": HORIZON_MAX_DAYS}
+                        signal = signal | {"plan": plan}
+                    result = simulate(frame, i, plan)
                 except Exception as e:
                     print(f"[Laboratorio] {ticker} {frame.index[i].date()}: {type(e).__name__}: {str(e)[:80]}")
                     continue
@@ -381,9 +400,10 @@ def run_lab(histories: dict, market_of: dict, sector_of: dict, market_states: di
 def _period_stats(trades: pd.DataFrame) -> dict:
     closed = trades[trades["outcome"] != "in corso"] if not trades.empty else trades
     if closed.empty:
-        return {"n": 0, "target": None, "stop": None, "netto": None, "extra": None}
+        return {"n": 0, "target": None, "stop": None, "win": None, "netto": None, "extra": None}
     return {
         "n": len(closed),
+        "win": (closed["gross_pct"] > 0).mean() * 100,
         "target": (closed["outcome"] == "target").mean() * 100,
         "stop": (closed["outcome"] == "stop").mean() * 100,
         "netto": net_of_tax(closed["gross_pct"].mean()),

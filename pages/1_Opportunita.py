@@ -801,6 +801,11 @@ def render_lab(lab: dict):
     elif best == "Regole attuali":
         verdict, color = ("Nessuna variante ha fatto meglio delle regole attuali nel periodo di prova: "
                           "le regole di stop non sono il problema principale."), ORANGE
+    elif rows[best]["a"]["extra"] <= 0:
+        b = rows[best]["b"]
+        verdict, color = ("Nessuna variante batte l'indice nel periodo di prova: la migliore, «" + best + "», "
+                          f"perde {rows[best]['a']['extra']:+.2f} punti e nella verifica fa {b['extra']:+.2f}. "
+                          "Cambiare queste regole non basta: serve un'idea diversa."), RED
     else:
         b = rows[best]["b"]
         better = b["extra"] is not None and cur_b["extra"] is not None and b["extra"] > cur_b["extra"]
@@ -824,17 +829,18 @@ def render_lab(lab: dict):
     table = pd.DataFrame([{
         "Variante": ("★ " if r["name"] == best else "") + r["name"],
         "Prova": r["a"]["extra"], "Verifica": r["b"]["extra"], "Operazioni": r["b"]["n"],
-        "Target": r["b"]["target"], "Stop": r["b"]["stop"], "Netto": r["b"]["netto"],
+        "In guadagno": r["b"]["win"], "Stop": r["b"]["stop"], "Netto": r["b"]["netto"],
     } for r in rep["rows"]])
     signed = lambda v: f"{v:+.2f}"
     pct0 = lambda v: f"{v:.0f}%"
     sign_color = lambda v: GREEN if v > 0 else RED
     html_table(table,
                formats={"Prova": signed, "Verifica": signed, "Operazioni": lambda v: f"{v:.0f}",
-                        "Target": pct0, "Stop": pct0, "Netto": lambda v: f"{v:+.2f}%"},
+                        "In guadagno": pct0, "Stop": pct0, "Netto": lambda v: f"{v:+.2f}%"},
                colors={"Prova": sign_color, "Verifica": sign_color, "Netto": sign_color})
     footnote("Prova e Verifica = punti guadagnati in più (o in meno) rispetto all'indice negli stessi giorni, in media "
-             "per operazione, nei due periodi. Le altre colonne si riferiscono al periodo di verifica. "
+             "per operazione, nei due periodi. Le altre colonne si riferiscono al periodo di verifica; «Stop» "
+             "conta solo le uscite in perdita allo stop iniziale. "
              "★ = variante scelta sul periodo di prova.")
     section("Cosa prova ogni variante")
     list_rows([(v["name"], v["note"], None) for v in LAB_VARIANTS])

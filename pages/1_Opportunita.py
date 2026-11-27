@@ -829,7 +829,7 @@ def render_lab(lab: dict):
     table = pd.DataFrame([{
         "Variante": ("★ " if r["name"] == best else "") + r["name"],
         "Prova": r["a"]["extra"], "Verifica": r["b"]["extra"], "Operazioni": r["b"]["n"],
-        "In guadagno": r["b"]["win"], "Stop": r["b"]["stop"], "Netto": r["b"]["netto"],
+        "In guadagno": r["b"].get("win"), "Stop": r["b"]["stop"], "Netto": r["b"]["netto"],
     } for r in rep["rows"]])
     signed = lambda v: f"{v:+.2f}"
     pct0 = lambda v: f"{v:.0f}%"

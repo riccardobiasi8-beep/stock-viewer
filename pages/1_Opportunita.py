@@ -14,7 +14,7 @@ import yfinance as yf
 
 from backtest import (LAB_VARIANTS, breakdown, lab_report, regime_frame, run_backtest, run_lab,
                       score_bucket, summarize)
-from momentum import MOMENTUM_VARIANTS, momentum_report, run_momentum
+from momentum import MOMENTUM_VARIANTS, REFERENCE_ETFS, momentum_report, run_momentum
 from data_sources import enrich_info, fundamentals_from_statements
 from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze, canonical_sector,
                          guess_currency, looks_like_fund,
@@ -22,7 +22,8 @@ from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze
                          sort_key, technical_precheck)
 from ui import (BLUE, CHART_DOWN, CHART_UP, GREEN, LABEL, LABEL2, LABEL3, ORANGE, RED, SEPARATOR, apply_style, badge, esc, footnote,
                 html_table, large_title, list_rows, score_rows, section, tiles)
-from universes import (EUROPE_EXCHANGES, EXCHANGES, US_UNIVERSES, fetch_universe_full,
+from universes import (fetch_sp500_changes, sp500_members_at,
+                       EUROPE_EXCHANGES, EXCHANGES, US_UNIVERSES, fetch_universe_full,
                        indices_for_ticker)
 
 st.set_page_config(page_title="Opportunità", page_icon="🎯", layout="wide",
@@ -314,6 +315,22 @@ def _universe_ok(name: str):
     if not symbols:
         raise RuntimeError("tabella dei titoli non trovata")
     return symbols, sectors
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _sp500_changes_ok():
+    changes = fetch_sp500_changes()
+    if changes.empty:
+        raise RuntimeError("tabella delle modifiche non trovata")
+    return changes
+
+
+def load_sp500_changes():
+    try:
+        return _sp500_changes_ok()
+    except Exception as e:
+        print(f"[Opportunità] modifiche S&P 500: {e}")
+        return None
 
 
 def load_universe(name: str):
@@ -847,16 +864,30 @@ def render_momentum(mom: dict):
         else:
             verdict, color = (f"Nessuna variante batte la media dei titoli nel periodo di prova: la migliore, «{best}», "
                               f"fa {a:+.1f} punti l'anno. Su questi titoli e in questi anni il momentum non ha funzionato."), RED
+    refs = [n for n in rep.get("references", []) if n in rows]
+    if best and refs:
+        etf = rows[refs[0]]["all"]["annuo"]
+        gap = rows[best]["all"]["annuo"] - etf
+        verdict += (f" Confronto con un fondo reale: «{refs[0]}» ha fatto {etf:+.1f}% l'anno negli stessi mesi, "
+                    f"{abs(gap):.1f} punti {'in meno' if gap > 0 else 'in più'} della nostra strategia.")
+        if gap > 15:
+            verdict += (" Uno scarto così ampio da un fondo che applica la stessa idea fa pensare che il test "
+                        "sia ancora gonfiato.")
     st.markdown(f"<div class='ios-callout' style='border-left-color:{color}'>{esc(verdict)}</div>",
                 unsafe_allow_html=True)
+    if mom.get("sp_note"):
+        footnote(mom["sp_note"] + ".")
+    if mom.get("europe"):
+        footnote("Per le borse europee non esiste uno storico delle composizioni: si usano gli elenchi di oggi, "
+                 "quindi la parte europea del risultato resta un po' gonfiata.")
 
     table = pd.DataFrame([{
         "Strategia": ("★ " if r["name"] == best else "") + r["name"],
         "Annuo": r["all"]["annuo"], "Annuo netto": r["all"]["annuo_netto"],
-        "Prova": r["a"]["vs"] if r["name"] in strategies else None,
-        "Verifica": r["b"]["vs"] if r["name"] in strategies else None,
+        "Prova": r["a"]["vs"] if r["name"] != "Media dell'elenco" else None,
+        "Verifica": r["b"]["vs"] if r["name"] != "Media dell'elenco" else None,
         "Peggior calo": r["all"]["peggior_calo"],
-        "Mesi meglio": r["all"]["mesi_meglio"] if r["name"] in strategies else None,
+        "Mesi meglio": r["all"]["mesi_meglio"] if r["name"] != "Media dell'elenco" else None,
     } for r in rep["rows"]])
     pct1 = lambda v: f"{v:+.1f}%"
     pts = lambda v: f"{v:+.1f}"
@@ -866,6 +897,7 @@ def render_momentum(mom: dict):
                colors={"Prova": sign_color, "Verifica": sign_color})
     footnote("Annuo = rendimento medio annuo dopo i costi di compravendita; netto = dopo l'imposta del 26% sul "
              "guadagno complessivo. Prova e Verifica = punti l'anno in più o in meno rispetto alla media dell'elenco "
+             "(per gli ETF: in valuta del fondo, solo come paragone) "
              "nei due periodi. Peggior calo = la perdita più grande dal massimo precedente. Mesi meglio = mesi in cui "
              "la strategia ha battuto la media.")
 
@@ -1019,6 +1051,15 @@ if view == "Backtest":
             symbols, _, _, sectors = load_universe(name)
             tickers += symbols; raw_sectors.update(sectors)
         tickers = [t for t in dict.fromkeys(tickers) if not looks_like_fund(raw_sectors.get(t))]
+        sp_changes, sp_current, sp_extra = None, None, []
+        if mode == "Momentum" and "S&P 500 (USA)" in bt_us:
+            sp_changes = load_sp500_changes()
+            if sp_changes is not None:
+                sp_current = set(load_universe("S&P 500 (USA)")[0])
+                cutoff = pd.Timestamp.today() - pd.DateOffset(years=bt_years + 1)
+                sp_extra = sorted({t for t in sp_changes.loc[sp_changes["date"] >= cutoff, "removed"]
+                                   if isinstance(t, str)} - set(tickers))
+                tickers += sp_extra
         if not tickers:
             st.warning("Nessun titolo da analizzare.")
         else:
@@ -1046,11 +1087,31 @@ if view == "Backtest":
 
             step = lambda k, n: progress.progress(0.5 + 0.5 * k / n, text=f"Simulo le operazioni: {k} di {n} titoli")
             if mode == "Momentum":
-                result = run_momentum(hists, market_of, market_states, years=bt_years, on_progress=lambda k, n:
+                eligible, sp_note = None, None
+                if sp_changes is not None:
+                    non_us = {t for t in hists if "." in t}
+                    member_cache = {}
+                    def eligible(date):
+                        if date not in member_cache:
+                            member_cache[date] = sp500_members_at(sp_current, sp_changes, date) | non_us
+                        return member_cache[date]
+                    found = sum(1 for t in sp_extra if t in hists)
+                    sp_note = (f"S&P 500 ricostruito mese per mese: ogni mese si usano solo i titoli che erano "
+                               f"nell'indice in quel momento ({found} titoli usciti nel frattempo recuperati, "
+                               f"{len(sp_extra) - found} senza dati su Yahoo)")
+                elif "S&P 500 (USA)" in bt_us:
+                    sp_note = ("Ricostruzione dell'S&P 500 non disponibile: si usa l'elenco di oggi, "
+                               "il risultato è gonfiato")
+                progress.progress(0.45, text="Scarico gli ETF momentum di confronto…")
+                references = {REFERENCE_ETFS[sym]: h for sym, h in bulk_history(list(REFERENCE_ETFS), period="5y").items()
+                              if h is not None and not h.empty}
+                result = run_momentum(hists, market_of, market_states, years=bt_years, eligible=eligible,
+                                      references=references, on_progress=lambda k, n:
                                       progress.progress(0.5 + 0.5 * k / n, text=f"Simulo i ribilanciamenti: {k} di {n} mesi"))
                 st.session_state["mom"] = {"report": momentum_report(result), "holdings": result["holdings"],
                                            "n_tickers": len(hists), "issues": result.get("issues", {}),
-                                           "top": result.get("top", pd.DataFrame())}
+                                           "top": result.get("top", pd.DataFrame()), "sp_note": sp_note,
+                                           "europe": bool(bt_eu)}
             elif mode == "Laboratorio regole":
                 lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
                               years=bt_years, step_days=bt_step, on_progress=step)

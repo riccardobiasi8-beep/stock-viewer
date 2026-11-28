@@ -233,3 +233,49 @@ def indices_for_ticker(ticker: str):
 
 def fetch_universe(name: str):
     return fetch_universe_full(name)[0]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# S&P 500 MESE PER MESE — per non far "conoscere il futuro" al backtest
+# ══════════════════════════════════════════════════════════════════════════════
+def parse_sp500_changes(html: str) -> pd.DataFrame:
+    """Tabella delle entrate e uscite dall'S&P 500: colonne date, added, removed (ticker formato Yahoo)."""
+    for table in _read_tables(html):
+        if not isinstance(table.columns, pd.MultiIndex):
+            continue
+        top = [str(c[0]).strip().lower() for c in table.columns]
+        if not any("added" in t for t in top) or not any("removed" in t for t in top):
+            continue
+        cols = list(table.columns)
+        date_col = next(c for c in cols if "date" in str(c[0]).lower())
+        def ticker_col(word):
+            return next((c for c in cols if word in str(c[0]).lower() and "ticker" in str(c[-1]).lower()), None)
+        added_col, removed_col = ticker_col("added"), ticker_col("removed")
+        if added_col is None or removed_col is None:
+            continue
+        out = pd.DataFrame({
+            "date": pd.to_datetime(table[date_col].astype(str).str.replace(r"\[.*?\]", "", regex=True),
+                                   format="mixed", errors="coerce"),
+            "added": [clean_symbol(v, "") for v in table[added_col]],
+            "removed": [clean_symbol(v, "") for v in table[removed_col]],
+        })
+        return out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+    return pd.DataFrame(columns=["date", "added", "removed"])
+
+
+def fetch_sp500_changes() -> pd.DataFrame:
+    response = requests.get(UNIVERSES["S&P 500 (USA)"]["url"], headers=HEADERS, timeout=20)
+    response.raise_for_status()
+    return parse_sp500_changes(response.text)
+
+
+def sp500_members_at(current, changes: pd.DataFrame, date) -> set:
+    """Composizione dell'indice in una data passata: si annullano a ritroso le modifiche successive."""
+    members = set(current)
+    later = changes[changes["date"] > pd.Timestamp(date)]
+    for row in later.iloc[::-1].itertuples():
+        if isinstance(row.added, str) and row.added:
+            members.discard(row.added)
+        if isinstance(row.removed, str) and row.removed:
+            members.add(row.removed)
+    return members

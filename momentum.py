@@ -107,8 +107,19 @@ def _passes_filters(ticker, frame, date, market_states_t) -> bool:
     return True
 
 
+REFERENCE_ETFS = {
+    "MTUM": "ETF momentum USA (MTUM)",
+    "IWMO.L": "ETF momentum mondo (IWMO)",
+}
+
+
 def run_momentum(histories: dict, market_of: dict, market_states: dict, years: float = 3,
-                 variants=MOMENTUM_VARIANTS, on_progress=None) -> dict:
+                 variants=MOMENTUM_VARIANTS, on_progress=None, eligible=None, references=None) -> dict:
+    """
+    eligible(date) -> insieme dei titoli che in quella data facevano parte dell'elenco, oppure None
+    se tutti i titoli scaricati sono ammessi (serve a ricostruire l'S&P 500 mese per mese).
+    references = {nome: storico} di fondi reali da mostrare come termine di paragone.
+    """
     """
     Restituisce, per ogni variante e per il confronto, una serie mensile di rendimenti (lordi, al netto
     dei costi di compravendita) e l'elenco dei titoli tenuti a ogni ribilanciamento.
@@ -124,6 +135,12 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
         return {"months": pd.DataFrame(), "holdings": {}, "issues": issues, "top": pd.DataFrame()}
 
     frames, rows, picked_returns = {}, [], []
+    ref_closes = {}
+    for name, h in (references or {}).items():
+        if h is not None and not h.empty:
+            c = h["Close"].dropna().astype(float)
+            c.index = _naive_index(c.index)
+            ref_closes[name] = c[~c.index.duplicated(keep="last")].sort_index()
     holdings = {v["name"]: [] for v in variants}
     previous = {v["name"]: set() for v in variants}
     values = closes.to_numpy()
@@ -134,6 +151,10 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
         date = closes.index[i]
         past, recent, now, later = values[i - LOOKBACK], values[i - SKIP], values[i], values[j]
         valid = ~np.isnan(past) & ~np.isnan(recent) & ~np.isnan(now) & ~np.isnan(later) & (past > 0) & (now > 0)
+        if eligible is not None:
+            members = eligible(date)
+            if members is not None:
+                valid &= np.array([t in members for t in closes.columns])
         if valid.sum() < 30:
             continue
         momentum = np.where(valid, recent / np.where(past > 0, past, np.nan) - 1, np.nan)
@@ -143,6 +164,9 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
 
         row = {"date": date, "end": closes.index[j],
                "Media dell'elenco": float(np.nanmean(returns[valid])) * 100}
+        for name, ref in ref_closes.items():
+            a, b = ref.asof(date), ref.asof(closes.index[j])
+            row[name] = (b / a - 1) * 100 if a and b and a > 0 else np.nan
         for v in variants:
             picks = []
             for t in ranked:
@@ -205,7 +229,9 @@ def momentum_report(result: dict, variants=MOMENTUM_VARIANTS) -> dict:
         return {"rows": [], "split": None, "curves": pd.DataFrame()}
     bench = months["Media dell'elenco"]
     split = months.index[len(months) // 2]
-    names = [v["name"] for v in variants] + ["Media dell'elenco"]
+    references = [c for c in months.columns if c not in ("end", "Media dell'elenco")
+                  and c not in {v["name"] for v in variants} and months[c].notna().all()]
+    names = [v["name"] for v in variants] + ["Media dell'elenco"] + references
     rows = []
     for name in names:
         series = months[name]
@@ -217,4 +243,5 @@ def momentum_report(result: dict, variants=MOMENTUM_VARIANTS) -> dict:
         })
     curves = (1 + months[names] / 100).cumprod() * 10_000
     curves.index = months["end"]
-    return {"rows": rows, "split": split, "curves": curves, "n_months": len(months)}
+    return {"rows": rows, "split": split, "curves": curves, "n_months": len(months),
+            "references": references}

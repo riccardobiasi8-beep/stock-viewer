@@ -33,15 +33,58 @@ MOMENTUM_VARIANTS = [
 ]
 
 
-def _close_table(histories: dict) -> pd.DataFrame:
-    closes = {}
+MAX_DAILY_JUMP = 3.0      # oltre ×3 o sotto ÷3 in una seduta: dato quasi certamente sbagliato
+
+
+def clean_prices(ticker: str, close: pd.Series):
+    """
+    Corregge o scarta prezzi sbagliati, che per il momentum sono pericolosi: un salto finto
+    sembra un rendimento enorme e finisce in cima alla classifica.
+    - Londra: tratti quotati in sterline invece che in pence (salto di circa 100 volte) → riportati in pence.
+    - Qualsiasi titolo con un salto giornaliero oltre ×3 o sotto ÷3 dopo la correzione → escluso.
+    Restituisce (serie corretta o None se esclusa, descrizione del problema o None).
+    """
+    c = close.copy()
+    note = None
+    if ticker.endswith(".L") and len(c) > 1:
+        ratio = (c / c.shift(1)).to_numpy()
+        factor = np.ones(len(c))
+        level = 1.0
+        for k in range(1, len(c)):
+            r = ratio[k]
+            if 60 <= r <= 160:          # da sterline a pence
+                level /= 100.0
+                note = "prezzi in sterline e pence mescolati, corretti"
+            elif 1 / 160 <= r <= 1 / 60:  # da pence a sterline
+                level *= 100.0
+                note = "prezzi in sterline e pence mescolati, corretti"
+            factor[k] = level
+        if note:
+            c = c * factor
+            # riporta tutto alla scala dell'ultimo prezzo (quella attuale)
+            c = c / factor[-1] * 1.0 if factor[-1] != 1.0 else c
+    ratio = (c / c.shift(1)).dropna()
+    if ((ratio > MAX_DAILY_JUMP) | (ratio < 1 / MAX_DAILY_JUMP)).any():
+        day = ratio[(ratio > MAX_DAILY_JUMP) | (ratio < 1 / MAX_DAILY_JUMP)].index[0]
+        jump = ratio.loc[day]
+        return None, f"salto di prezzo anomalo il {pd.Timestamp(day).strftime('%d/%m/%Y')} (×{jump:.2f}): escluso"
+    return c, note
+
+
+def _close_table(histories: dict):
+    closes, issues = {}, {}
     for ticker, h in histories.items():
         if h is None or h.empty:
             continue
         c = h["Close"].dropna().astype(float)
         c.index = _naive_index(c.index)
-        closes[ticker] = c[~c.index.duplicated(keep="last")]
-    return pd.DataFrame(closes).sort_index().ffill(limit=5)
+        c = c[~c.index.duplicated(keep="last")]
+        c, note = clean_prices(ticker, c)
+        if note:
+            issues[ticker] = note
+        if c is not None:
+            closes[ticker] = c
+    return pd.DataFrame(closes).sort_index().ffill(limit=5), issues
 
 
 def _passes_filters(ticker, frame, date, market_states_t) -> bool:
@@ -70,17 +113,17 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
     Restituisce, per ogni variante e per il confronto, una serie mensile di rendimenti (lordi, al netto
     dei costi di compravendita) e l'elenco dei titoli tenuti a ogni ribilanciamento.
     """
-    closes = _close_table(histories)
+    closes, issues = _close_table(histories)
     if closes.empty:
-        return {"months": pd.DataFrame(), "holdings": {}}
+        return {"months": pd.DataFrame(), "holdings": {}, "issues": issues, "top": pd.DataFrame()}
     end = closes.index[-1]
     start = end - pd.DateOffset(days=int(round(years * 365)))
     positions = [i for i in range(LOOKBACK, len(closes) - 1, REBALANCE_DAYS)
                  if closes.index[i] >= start]
     if len(positions) < 3:
-        return {"months": pd.DataFrame(), "holdings": {}}
+        return {"months": pd.DataFrame(), "holdings": {}, "issues": issues, "top": pd.DataFrame()}
 
-    frames, rows = {}, []
+    frames, rows, picked_returns = {}, [], []
     holdings = {v["name"]: [] for v in variants}
     previous = {v["name"]: set() for v in variants}
     values = closes.to_numpy()
@@ -117,6 +160,9 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
                 previous[v["name"]] = set()
                 continue
             gross = float(np.mean([ret_of[t] for t in picks])) * 100
+            for t in picks:
+                picked_returns.append({"Titolo": t, "Strategia": v["name"], "Dal": date.date(),
+                                       "Al": closes.index[j].date(), "Rendimento": ret_of[t] * 100})
             changed = len(set(picks) - previous[v["name"]]) / len(picks)       # quota di portafoglio rinnovata
             row[v["name"]] = gross - changed * 2 * COST_PCT
             holdings[v["name"]].append((date, picks))
@@ -124,7 +170,11 @@ def run_momentum(histories: dict, market_of: dict, market_states: dict, years: f
         rows.append(row)
 
     months = pd.DataFrame(rows).set_index("date")
-    return {"months": months, "holdings": holdings}
+    top = pd.DataFrame(picked_returns)
+    if not top.empty:     # i mesi migliori di ogni titolo scelto, una riga per titolo e mese
+        top = (top.sort_values("Rendimento", ascending=False)
+                  .drop_duplicates(["Titolo", "Dal"]).head(15).reset_index(drop=True))
+    return {"months": months, "holdings": holdings, "issues": issues, "top": top}
 
 
 def _stats(monthly: pd.Series, benchmark: pd.Series) -> dict:

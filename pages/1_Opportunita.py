@@ -869,6 +869,25 @@ def render_momentum(mom: dict):
              "nei due periodi. Peggior calo = la perdita più grande dal massimo precedente. Mesi meglio = mesi in cui "
              "la strategia ha battuto la media.")
 
+    top = mom.get("top")
+    if top is not None and not top.empty:
+        section("Controllo dei dati", "I rendimenti mensili più alti dei titoli scelti. Se il risultato dipende da "
+                "pochi valori enormi (centinaia di punti in un mese), è probabile un errore nei prezzi: controlla "
+                "quei titoli nella pagina principale.")
+        html_table(top[["Titolo", "Dal", "Al", "Rendimento"]],
+                   formats={"Dal": lambda v: pd.Timestamp(v).strftime("%d/%m/%Y"),
+                            "Al": lambda v: pd.Timestamp(v).strftime("%d/%m/%Y"),
+                            "Rendimento": lambda v: f"{v:+.1f}%"},
+                   colors={"Rendimento": lambda v: RED if v > 100 else LABEL})
+    issues = mom.get("issues") or {}
+    if issues:
+        excluded = {t: n for t, n in issues.items() if "escluso" in n}
+        fixed = {t: n for t, n in issues.items() if t not in excluded}
+        n_ex, n_fx = len(excluded), len(fixed)
+        with st.expander(f"Prezzi controllati: {n_ex} {'titolo escluso' if n_ex == 1 else 'titoli esclusi'}, "
+                         f"{n_fx} {'corretto' if n_fx == 1 else 'corretti'}"):
+            list_rows([(t, n, RED if t in excluded else ORANGE) for t, n in sorted(issues.items())])
+
     section("10.000 € investiti", "Andamento del capitale, prima delle tasse")
     curves = rep["curves"]
     palette = {strategies[0]: BLUE, strategies[1]: GREEN, strategies[2]: ORANGE}
@@ -1030,7 +1049,8 @@ if view == "Backtest":
                 result = run_momentum(hists, market_of, market_states, years=bt_years, on_progress=lambda k, n:
                                       progress.progress(0.5 + 0.5 * k / n, text=f"Simulo i ribilanciamenti: {k} di {n} mesi"))
                 st.session_state["mom"] = {"report": momentum_report(result), "holdings": result["holdings"],
-                                           "n_tickers": len(hists)}
+                                           "n_tickers": len(hists), "issues": result.get("issues", {}),
+                                           "top": result.get("top", pd.DataFrame())}
             elif mode == "Laboratorio regole":
                 lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
                               years=bt_years, step_days=bt_step, on_progress=step)

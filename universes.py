@@ -238,42 +238,85 @@ def fetch_universe(name: str):
 # ══════════════════════════════════════════════════════════════════════════════
 # S&P 500 MESE PER MESE — per non far "conoscere il futuro" al backtest
 # ══════════════════════════════════════════════════════════════════════════════
+def _table_grid(table):
+    """Righe di una tabella HTML con le celle unite (rowspan/colspan) già espanse: [(testi, solo_intestazioni)]."""
+    grid, pending = [], {}          # pending: colonna -> (righe rimanenti, testo, è_th)
+    for tr in table.xpath("./tr|./thead/tr|./tbody/tr|./tfoot/tr"):
+        cells = tr.xpath("./th|./td")
+        row, kinds, col, k = [], [], 0, 0
+        while k < len(cells) or col in pending:
+            if col in pending:
+                left, text, is_th = pending[col]
+                row.append(text); kinds.append(is_th)
+                if left <= 1:
+                    del pending[col]
+                else:
+                    pending[col] = (left - 1, text, is_th)
+                col += 1
+                continue
+            cell = cells[k]; k += 1
+            for sup in cell.xpath(".//sup"):
+                sup.drop_tree()
+            text = " ".join(cell.text_content().split())
+            is_th = cell.tag == "th"
+            try:
+                span = max(1, int(cell.get("colspan", 1)))
+                rows = max(1, int(cell.get("rowspan", 1)))
+            except ValueError:
+                span, rows = 1, 1
+            for _ in range(span):
+                row.append(text); kinds.append(is_th)
+                if rows > 1:
+                    pending[col] = (rows - 1, text, is_th)
+                col += 1
+        if row:
+            grid.append((row, all(kinds)))
+    return grid
+
+
 def parse_sp500_changes(html: str) -> pd.DataFrame:
     """
     Tabella delle entrate e uscite dall'S&P 500: colonne date, added, removed (ticker formato Yahoo).
-    La tabella si riconosce dal contenuto (colonne «Added» e «Removed»), qualunque sia la forma delle
-    intestazioni: su una o due righe, o appiattite in «Added», «Added.1».
+    Letta cella per cella dall'HTML (le celle unite sono gestite qui), e riconosciuta dal contenuto:
+    intestazioni che contengono «Added» e «Removed».
     """
+    import lxml.html
+    tables = lxml.html.fromstring(html).xpath("//table")
     seen = []
-    for table in _read_tables(html):
-        names = [" ".join(str(x) for x in c).strip() if isinstance(c, tuple) else str(c) for c in table.columns]
-        low = [n.lower() for n in names]
-        if not any("removed" in n for n in low):
+    for table in tables:
+        grid = _table_grid(table)
+        header = [r for r, only_th in grid[:3] if only_th]
+        if not header:
             continue
-        seen.append(names[:8])
-        added = [i for i, n in enumerate(low) if "added" in n]
-        removed = [i for i, n in enumerate(low) if "removed" in n]
-        dates = [i for i, n in enumerate(low) if "date" in n and "added" not in n and "removed" not in n]
+        width = max(len(r) for r in header)
+        labels = [" ".join(dict.fromkeys(r[i] for r in header if i < len(r))).lower() for i in range(width)]
+        if not any("removed" in l for l in labels):
+            continue
+        seen.append(labels[:8])
+        added = [i for i, l in enumerate(labels) if "added" in l]
+        removed = [i for i, l in enumerate(labels) if "removed" in l]
+        dates = [i for i, l in enumerate(labels) if "date" in l and "added" not in l and "removed" not in l]
         if not added or not removed:
             continue
-        # la colonna del ticker è quella marcata "ticker", altrimenti la prima del gruppo
-        def ticker_of(group):
-            marked = [i for i in group if "ticker" in low[i] or "symbol" in low[i]]
-            return (marked or group)[0]
-        date_i = dates[0] if dates else 0
-        out = pd.DataFrame({
-            "date": pd.to_datetime(table.iloc[:, date_i].astype(str).str.replace(r"\[.*?\]", "", regex=True),
-                                   format="mixed", errors="coerce"),
-            "added": [clean_symbol(v, "") for v in table.iloc[:, ticker_of(added)]],
-            "removed": [clean_symbol(v, "") for v in table.iloc[:, ticker_of(removed)]],
-        })
+        pick = lambda group: ([i for i in group if "ticker" in labels[i] or "symbol" in labels[i]] or group)[0]
+        a_i, r_i, d_i = pick(added), pick(removed), (dates[0] if dates else 0)
+        records = []
+        for row, only_th in grid:
+            if only_th or len(row) <= max(a_i, r_i, d_i):
+                continue
+            records.append({"date": row[d_i], "added": clean_symbol(row[a_i], ""),
+                            "removed": clean_symbol(row[r_i], "")})
+        out = pd.DataFrame(records, columns=["date", "added", "removed"])
+        raw_dates = out["date"].head(3).tolist()
+        out["date"] = pd.to_datetime(out["date"], format="mixed", errors="coerce")
         out = out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
         if len(out) >= 20:
             return out
-        seen[-1] = names[:8] + [f"date lette: {len(out)}", f"esempi: {table.iloc[:3, date_i].astype(str).tolist()}"]
+        seen[-1] = labels[:8] + [f"date lette: {len(out)}", f"esempi: {raw_dates}"]
     if seen:
         raise ValueError(f"tabella delle modifiche non interpretata; intestazioni: {seen[0]}")
-    raise ValueError("nessuna tabella con colonne Added/Removed nella pagina")
+    heads = [[" ".join(c.text_content().split())[:20] for c in t.xpath(".//tr[1]/th")][:5] for t in tables[:6]]
+    raise ValueError(f"nessuna tabella con colonne Added/Removed; {len(tables)} tabelle, prime intestazioni: {heads}")
 
 
 def fetch_sp500_changes() -> pd.DataFrame:

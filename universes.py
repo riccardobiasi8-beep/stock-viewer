@@ -239,37 +239,41 @@ def fetch_universe(name: str):
 # S&P 500 MESE PER MESE — per non far "conoscere il futuro" al backtest
 # ══════════════════════════════════════════════════════════════════════════════
 def parse_sp500_changes(html: str) -> pd.DataFrame:
-    """Tabella delle entrate e uscite dall'S&P 500: colonne date, added, removed (ticker formato Yahoo)."""
-    found_headers = []
+    """
+    Tabella delle entrate e uscite dall'S&P 500: colonne date, added, removed (ticker formato Yahoo).
+    La tabella si riconosce dal contenuto (colonne «Added» e «Removed»), qualunque sia la forma delle
+    intestazioni: su una o due righe, o appiattite in «Added», «Added.1».
+    """
+    seen = []
     for table in _read_tables(html):
-        if not isinstance(table.columns, pd.MultiIndex):
-            flat = [str(c) for c in table.columns]
-            if any("added" in c.lower() for c in flat):
-                found_headers.append(flat)
+        names = [" ".join(str(x) for x in c).strip() if isinstance(c, tuple) else str(c) for c in table.columns]
+        low = [n.lower() for n in names]
+        if not any("removed" in n for n in low):
             continue
-        top = [str(c[0]).strip().lower() for c in table.columns]
-        if not any("added" in t for t in top) or not any("removed" in t for t in top):
+        seen.append(names[:8])
+        added = [i for i, n in enumerate(low) if "added" in n]
+        removed = [i for i, n in enumerate(low) if "removed" in n]
+        dates = [i for i, n in enumerate(low) if "date" in n and "added" not in n and "removed" not in n]
+        if not added or not removed:
             continue
-        cols = list(table.columns)
-        date_col = next(c for c in cols if "date" in str(c[0]).lower())
-        def ticker_col(word):
-            return next((c for c in cols if word in str(c[0]).lower() and "ticker" in str(c[-1]).lower()), None)
-        added_col, removed_col = ticker_col("added"), ticker_col("removed")
-        if added_col is None or removed_col is None:
-            continue
+        # la colonna del ticker è quella marcata "ticker", altrimenti la prima del gruppo
+        def ticker_of(group):
+            marked = [i for i in group if "ticker" in low[i] or "symbol" in low[i]]
+            return (marked or group)[0]
+        date_i = dates[0] if dates else 0
         out = pd.DataFrame({
-            "date": pd.to_datetime(table[date_col].astype(str).str.replace(r"\[.*?\]", "", regex=True),
+            "date": pd.to_datetime(table.iloc[:, date_i].astype(str).str.replace(r"\[.*?\]", "", regex=True),
                                    format="mixed", errors="coerce"),
-            "added": [clean_symbol(v, "") for v in table[added_col]],
-            "removed": [clean_symbol(v, "") for v in table[removed_col]],
+            "added": [clean_symbol(v, "") for v in table.iloc[:, ticker_of(added)]],
+            "removed": [clean_symbol(v, "") for v in table.iloc[:, ticker_of(removed)]],
         })
         out = out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
-        if out.empty:
-            raise ValueError(f"date non lette; esempi: {table[date_col].astype(str).head(3).tolist()}")
-        return out
-    if found_headers:
-        raise ValueError(f"tabella trovata ma con intestazioni inattese: {found_headers[0][:8]}")
-    return pd.DataFrame(columns=["date", "added", "removed"])
+        if len(out) >= 20:
+            return out
+        seen[-1] = names[:8] + [f"date lette: {len(out)}", f"esempi: {table.iloc[:3, date_i].astype(str).tolist()}"]
+    if seen:
+        raise ValueError(f"tabella delle modifiche non interpretata; intestazioni: {seen[0]}")
+    raise ValueError("nessuna tabella con colonne Added/Removed nella pagina")
 
 
 def fetch_sp500_changes() -> pd.DataFrame:

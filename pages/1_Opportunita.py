@@ -326,11 +326,12 @@ def _sp500_changes_ok():
 
 
 def load_sp500_changes():
+    """(tabella delle modifiche, None) oppure (None, motivo dell'errore)."""
     try:
-        return _sp500_changes_ok()
+        return _sp500_changes_ok(), None
     except Exception as e:
         print(f"[Opportunità] modifiche S&P 500: {e}")
-        return None
+        return None, f"{type(e).__name__}: {str(e)[:200]}"
 
 
 def load_universe(name: str):
@@ -1051,9 +1052,9 @@ if view == "Backtest":
             symbols, _, _, sectors = load_universe(name)
             tickers += symbols; raw_sectors.update(sectors)
         tickers = [t for t in dict.fromkeys(tickers) if not looks_like_fund(raw_sectors.get(t))]
-        sp_changes, sp_current, sp_extra = None, None, []
+        sp_changes, sp_current, sp_extra, sp_error = None, None, [], None
         if mode == "Momentum" and "S&P 500 (USA)" in bt_us:
-            sp_changes = load_sp500_changes()
+            sp_changes, sp_error = load_sp500_changes()
             if sp_changes is not None:
                 sp_current = set(load_universe("S&P 500 (USA)")[0])
                 cutoff = pd.Timestamp.today() - pd.DateOffset(years=bt_years + 1)
@@ -1101,7 +1102,7 @@ if view == "Backtest":
                                f"{len(sp_extra) - found} senza dati su Yahoo)")
                 elif "S&P 500 (USA)" in bt_us:
                     sp_note = ("Ricostruzione dell'S&P 500 non disponibile: si usa l'elenco di oggi, "
-                               "il risultato è gonfiato")
+                               f"il risultato è gonfiato (motivo: {sp_error})")
                 progress.progress(0.45, text="Scarico gli ETF momentum di confronto…")
                 references = {REFERENCE_ETFS[sym]: h for sym, h in bulk_history(list(REFERENCE_ETFS), period="5y").items()
                               if h is not None and not h.empty}

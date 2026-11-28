@@ -240,8 +240,12 @@ def fetch_universe(name: str):
 # ══════════════════════════════════════════════════════════════════════════════
 def parse_sp500_changes(html: str) -> pd.DataFrame:
     """Tabella delle entrate e uscite dall'S&P 500: colonne date, added, removed (ticker formato Yahoo)."""
+    found_headers = []
     for table in _read_tables(html):
         if not isinstance(table.columns, pd.MultiIndex):
+            flat = [str(c) for c in table.columns]
+            if any("added" in c.lower() for c in flat):
+                found_headers.append(flat)
             continue
         top = [str(c[0]).strip().lower() for c in table.columns]
         if not any("added" in t for t in top) or not any("removed" in t for t in top):
@@ -259,7 +263,12 @@ def parse_sp500_changes(html: str) -> pd.DataFrame:
             "added": [clean_symbol(v, "") for v in table[added_col]],
             "removed": [clean_symbol(v, "") for v in table[removed_col]],
         })
-        return out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        out = out.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        if out.empty:
+            raise ValueError(f"date non lette; esempi: {table[date_col].astype(str).head(3).tolist()}")
+        return out
+    if found_headers:
+        raise ValueError(f"tabella trovata ma con intestazioni inattese: {found_headers[0][:8]}")
     return pd.DataFrame(columns=["date", "added", "removed"])
 
 

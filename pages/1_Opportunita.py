@@ -120,13 +120,14 @@ def fetch_history(ticker: str, period: str = "2y") -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def bulk_history(tickers, chunk=100, on_progress=None, period="2y") -> dict:
+def bulk_history(tickers, chunk=100, on_progress=None, period="2y", start=None) -> dict:
     """Scarica lo storico di molti titoli con poche richieste."""
     out = {}
-    for start in range(0, len(tickers), chunk):
-        batch = tickers[start:start + chunk]
+    for pos in range(0, len(tickers), chunk):
+        batch = tickers[pos:pos + chunk]
         try:
-            df = yf.download(batch, period=period, auto_adjust=True, group_by="ticker",
+            span = {"start": start} if start else {"period": period}
+            df = yf.download(batch, **span, auto_adjust=True, group_by="ticker",
                              threads=True, progress=False)
         except Exception as e:
             print(f"[Opportunità] download: {e}")
@@ -141,7 +142,7 @@ def bulk_history(tickers, chunk=100, on_progress=None, period="2y") -> dict:
                     h = df
             out[t] = h.dropna(how="all") if h is not None else pd.DataFrame()
         if on_progress:
-            on_progress(min(start + chunk, len(tickers)), len(tickers))
+            on_progress(min(pos + chunk, len(tickers)), len(tickers))
     return out
 
 
@@ -853,7 +854,7 @@ def render_backtest(bt: dict):
 def render_momentum(mom: dict):
     rep = mom["report"]
     if not rep["rows"]:
-        st.info("Storico insufficiente per il test del momentum: servono almeno 4 anni di prezzi.")
+        st.info("Storico insufficiente per il test del momentum: servono almeno 13 mesi di prezzi prima del periodo scelto. Prova un periodo più corto.")
         return
     rows = {r["name"]: r for r in rep["rows"]}
     split = pd.Timestamp(rep["split"]).strftime("%m/%Y")
@@ -1051,11 +1052,9 @@ if view == "Backtest":
         c1, c2 = st.columns(2)
         with c1:
             if mode in ("Laboratorio regole", "Momentum"):
-                period = "3 anni"
-                st.markdown("<div class='ios-footnote' style='margin-top:26px'>Periodo: ultimi 3 anni</div>",
-                            unsafe_allow_html=True)
+                period = segmented("Periodo", ["3 anni", "5 anni", "10 anni"], "3 anni", "bt_period_long")
             else:
-                period = segmented("Periodo", ["1 anno", "2 anni", "3 anni"], "2 anni", "bt_period")
+                period = segmented("Periodo", ["1 anno", "3 anni", "5 anni", "10 anni"], "3 anni", "bt_period_all")
         with c2:
             if mode == "Momentum":
                 frequency = "Ogni mese"
@@ -1063,13 +1062,18 @@ if view == "Backtest":
                             unsafe_allow_html=True)
             else:
                 frequency = segmented("Controlli", ["Ogni mese", "Ogni 2 settimane"], "Ogni mese", "bt_freq")
-        footnote(f"Circa {bt_approx} titoli" + (" · può richiedere diversi minuti" if bt_approx > 300 else ""))
+        long_test = period in ("5 anni", "10 anni")
+        footnote(f"Circa {bt_approx} titoli" + (" · può richiedere diversi minuti" if bt_approx > 300 or long_test else "")
+                 + (" · con 10 anni e tutti i mercati l'app potrebbe esaurire la memoria: in quel caso prova "
+                    "un mercato alla volta" if period == "10 anni" and bt_approx > 600 else ""))
         run_bt = st.button({"Laboratorio regole": "Avvia laboratorio", "Momentum": "Prova il momentum"}.get(
                                mode, "Avvia backtest"),
                            type="primary", key="bt_run", width="stretch", disabled=not (bt_eu or bt_us))
 
     if run_bt:
         bt_years = int(period.split()[0])
+        # storico da scaricare: il periodo del test più circa un anno per gli indicatori iniziali
+        dl_start = (pd.Timestamp.today() - pd.DateOffset(years=bt_years + 2)).strftime("%Y-%m-%d")
         bt_step = 21 if frequency == "Ogni mese" else 10
         tickers, raw_sectors = [], {}
         for name in bt_eu:
@@ -1091,14 +1095,14 @@ if view == "Backtest":
         if not tickers:
             st.warning("Nessun titolo da analizzare.")
         else:
-            progress = st.progress(0.0, text=f"Scarico 5 anni di prezzi per {len(tickers)} titoli…")
-            hists = bulk_history(tickers, period="5y", on_progress=lambda done, total: progress.progress(
+            progress = st.progress(0.0, text=f"Scarico lo storico dei prezzi di {len(tickers)} titoli…")
+            hists = bulk_history(tickers, start=dl_start, on_progress=lambda done, total: progress.progress(
                 done / total * 0.4, text=f"Prezzi scaricati per {done} di {total} titoli"))
             hists = {t: h for t, h in hists.items() if h is not None and not h.empty}
 
             progress.progress(0.4, text="Scarico indici ed ETF di settore…")
             candidates = sorted({c for t in hists for c in index_candidates_for(t)})
-            index_hists = bulk_history(candidates, period="5y")
+            index_hists = bulk_history(candidates, start=dl_start)
             market_of = {}
             for t in hists:
                 for c in index_candidates_for(t):
@@ -1109,7 +1113,7 @@ if view == "Backtest":
             market_states = {c: regime_frame(index_hists[c]) for c in set(market_of.values())}
             sector_of = {t: (b["etf"] if (b := sector_benchmark(t, raw_sectors.get(t))) else None) for t in hists}
             etfs = sorted({e for e in sector_of.values() if e})
-            etf_hists = bulk_history(etfs, period="5y") if etfs else {}
+            etf_hists = bulk_history(etfs, start=dl_start) if etfs else {}
             sector_states = {e: regime_frame(h) for e, h in etf_hists.items()
                              if h is not None and not h.empty and h["Close"].dropna().shape[0] >= 221}
 
@@ -1143,7 +1147,7 @@ if view == "Backtest":
                         sp_note = ("Ricostruzione dell'S&P 500 non disponibile: si usa l'elenco di oggi, "
                                    f"il risultato è gonfiato (motivo: {sp_error}; {added_error})")
                 progress.progress(0.45, text="Scarico gli ETF momentum di confronto…")
-                references = {REFERENCE_ETFS[sym]: h for sym, h in bulk_history(list(REFERENCE_ETFS), period="5y").items()
+                references = {REFERENCE_ETFS[sym]: h for sym, h in bulk_history(list(REFERENCE_ETFS), start=dl_start).items()
                               if h is not None and not h.empty}
                 result = run_momentum(hists, market_of, market_states, years=bt_years, eligible=eligible,
                                       references=references, on_progress=lambda k, n:

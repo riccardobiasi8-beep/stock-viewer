@@ -335,3 +335,30 @@ def sp500_members_at(current, changes: pd.DataFrame, date) -> set:
         if isinstance(row.removed, str) and row.removed:
             members.add(row.removed)
     return members
+
+
+def parse_sp500_date_added(html: str) -> dict:
+    """{ticker: data di ingresso nell'S&P 500} dalla tabella dei titoli attuali (colonna «Date added»)."""
+    for table in _read_tables(html):
+        names = [" ".join(str(x) for x in c).strip() if isinstance(c, tuple) else str(c) for c in table.columns]
+        low = [n.lower() for n in names]
+        sym = next((i for i, n in enumerate(low) if "symbol" in n or "ticker" in n), None)
+        added = next((i for i, n in enumerate(low) if "date added" in n or n == "added"), None)
+        if sym is None or added is None:
+            continue
+        raw = table.iloc[:, added].astype(str).str.extract(r"(\d{4}-\d{2}-\d{2}|[A-Z][a-z]+ \d{1,2}, \d{4})")[0]
+        dates = pd.to_datetime(raw, format="mixed", errors="coerce")
+        out = {}
+        for t, d in zip(table.iloc[:, sym], dates):
+            t = clean_symbol(t, "")
+            if t and pd.notna(d):
+                out[t] = d
+        if len(out) >= 400:
+            return out
+    raise ValueError("colonna «Date added» non trovata")
+
+
+def fetch_sp500_date_added() -> dict:
+    response = requests.get(UNIVERSES["S&P 500 (USA)"]["url"], headers=HEADERS, timeout=20)
+    response.raise_for_status()
+    return parse_sp500_date_added(response.text)

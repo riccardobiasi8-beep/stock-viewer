@@ -22,7 +22,7 @@ from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze
                          sort_key, technical_precheck)
 from ui import (BLUE, CHART_DOWN, CHART_UP, GREEN, LABEL, LABEL2, LABEL3, ORANGE, RED, SEPARATOR, apply_style, badge, esc, footnote,
                 html_table, large_title, list_rows, score_rows, section, tiles)
-from universes import (fetch_sp500_changes, sp500_members_at,
+from universes import (fetch_sp500_changes, fetch_sp500_date_added, sp500_members_at,
                        EUROPE_EXCHANGES, EXCHANGES, US_UNIVERSES, fetch_universe_full,
                        indices_for_ticker)
 
@@ -323,6 +323,18 @@ def _sp500_changes_ok():
     if changes.empty:
         raise RuntimeError("tabella delle modifiche non trovata")
     return changes
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _sp500_date_added_ok():
+    return fetch_sp500_date_added()
+
+
+def load_sp500_date_added():
+    try:
+        return _sp500_date_added_ok(), None
+    except Exception as e:
+        return None, f"{type(e).__name__}: {str(e)[:200]}"
 
 
 def load_sp500_changes():
@@ -1101,8 +1113,20 @@ if view == "Backtest":
                                f"nell'indice in quel momento ({found} titoli usciti nel frattempo recuperati, "
                                f"{len(sp_extra) - found} senza dati su Yahoo)")
                 elif "S&P 500 (USA)" in bt_us:
-                    sp_note = ("Ricostruzione dell'S&P 500 non disponibile: si usa l'elenco di oggi, "
-                               f"il risultato è gonfiato (motivo: {sp_error})")
+                    date_added, added_error = load_sp500_date_added()
+                    if date_added:
+                        non_us = {t for t in hists if "." in t}
+                        member_cache = {}
+                        def eligible(date):
+                            if date not in member_cache:
+                                member_cache[date] = {t for t, d in date_added.items() if d <= date} | non_us
+                            return member_cache[date]
+                        sp_note = ("S&P 500 corretto con la data di ingresso di ogni titolo: ogni mese si usano solo "
+                                   "i titoli che erano già nell'indice (es. SMCI solo da marzo 2024). I titoli usciti "
+                                   "dall'indice nel frattempo non sono recuperabili, quindi resta un piccolo vantaggio")
+                    else:
+                        sp_note = ("Ricostruzione dell'S&P 500 non disponibile: si usa l'elenco di oggi, "
+                                   f"il risultato è gonfiato (motivo: {sp_error}; {added_error})")
                 progress.progress(0.45, text="Scarico gli ETF momentum di confronto…")
                 references = {REFERENCE_ETFS[sym]: h for sym, h in bulk_history(list(REFERENCE_ETFS), period="5y").items()
                               if h is not None and not h.empty}

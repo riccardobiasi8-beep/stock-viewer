@@ -110,7 +110,12 @@ def _passes_filters(ticker, frame, date, market_states_t) -> bool:
 REFERENCE_ETFS = {
     "MTUM": "ETF momentum USA (MTUM)",
     "IWMO.L": "ETF momentum mondo (IWMO)",
+    "SPY": "ETF S&P 500 (SPY)",
+    "EXSA.DE": "ETF Europa STOXX 600 (EXSA)",
 }
+INDEX_ETF = {"us": "ETF S&P 500 (SPY)", "eu": "ETF Europa STOXX 600 (EXSA)"}
+MOMENTUM_ETF = "ETF momentum USA (MTUM)"
+MIN_EDGE = 3.0          # punti l'anno sopra la media, in entrambi i periodi, per un verdetto verde
 
 
 def run_momentum(histories: dict, market_of: dict, market_states: dict, years: float = 3,

@@ -14,7 +14,8 @@ import yfinance as yf
 
 from backtest import (LAB_VARIANTS, breakdown, lab_report, regime_frame, run_backtest, run_lab,
                       score_bucket, summarize)
-from momentum import MOMENTUM_VARIANTS, REFERENCE_ETFS, momentum_report, run_momentum
+from momentum import (INDEX_ETF, MIN_EDGE, MOMENTUM_ETF, MOMENTUM_VARIANTS, REFERENCE_ETFS,
+                      momentum_report, run_momentum)
 from data_sources import enrich_info, fundamentals_from_statements
 from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze, canonical_sector,
                          guess_currency, looks_like_fund,
@@ -863,29 +864,43 @@ def render_momentum(mom: dict):
     strategies = [v["name"] for v in MOMENTUM_VARIANTS]
     candidates = [n for n in strategies if rows[n]["a"]["vs"] is not None]
     best = max(candidates, key=lambda n: rows[n]["a"]["vs"]) if candidates else None
+    # Il riferimento pratico: l'ETF sull'indice che si comprerebbe comunque
+    index_name = INDEX_ETF["us"] if mom.get("us", True) else INDEX_ETF["eu"]
+    index_row = rows.get(index_name)
     if best is None:
         verdict, color = "Dati insufficienti per un confronto.", ORANGE
     else:
         a, b, total = rows[best]["a"]["vs"], rows[best]["b"]["vs"], rows[best]["all"]
-        if a > 0 and b > 0:
-            verdict, color = (f"«{best}» batte la media dei titoli sia nel periodo di prova ({a:+.1f} punti l'anno) "
-                              f"sia nella verifica ({b:+.1f}). Sull'intero periodo: {total['annuo']:+.1f}% l'anno "
-                              f"lordo, {total['annuo_netto']:+.1f}% netto. È un risultato da prendere sul serio."), GREEN
-        elif a > 0:
-            verdict, color = (f"«{best}» batte la media nel periodo di prova ({a:+.1f} punti l'anno) ma non nella "
-                              f"verifica ({b:+.1f}): il vantaggio non è stabile."), ORANGE
+        parts = [f"«{best}»: {total['annuo']:+.1f}% l'anno lordo ({total['annuo_netto']:+.1f}% netto), "
+                 f"{a:+.1f} punti l'anno sulla media dei titoli nel periodo di prova e {b:+.1f} nella verifica."]
+        beats_index = None
+        if index_row and index_row["all"]["annuo"] is not None:
+            idx = index_row["all"]
+            beats_index = total["annuo"] - idx["annuo"]
+            parts.append(f"Il semplice «{index_name}» ha fatto {idx['annuo']:+.1f}% l'anno: la strategia ha reso "
+                         f"{abs(beats_index):.1f} punti l'anno {'in più' if beats_index >= 0 else 'in meno'}, "
+                         f"con un calo massimo di {total['peggior_calo']:.0f}% contro {idx['peggior_calo']:.0f}% "
+                         "dell'ETF.")
+        if a >= MIN_EDGE and b >= MIN_EDGE and (beats_index is None or beats_index >= MIN_EDGE):
+            color = GREEN
+            parts.append("Vantaggio chiaro e stabile: vale la pena approfondire.")
+        elif a > 0 and b > 0 and (beats_index is None or beats_index > 0):
+            color = ORANGE
+            parts.append(f"Vantaggio presente ma piccolo (sotto i {MIN_EDGE:.0f} punti l'anno in almeno un "
+                         "confronto): con 3 anni di dati potrebbe essere in parte fortuna.")
         else:
-            verdict, color = (f"Nessuna variante batte la media dei titoli nel periodo di prova: la migliore, «{best}», "
-                              f"fa {a:+.1f} punti l'anno. Su questi titoli e in questi anni il momentum non ha funzionato."), RED
-    refs = [n for n in rep.get("references", []) if n in rows]
-    if best and refs:
-        etf = rows[refs[0]]["all"]["annuo"]
-        gap = rows[best]["all"]["annuo"] - etf
-        verdict += (f" Confronto con un fondo reale: «{refs[0]}» ha fatto {etf:+.1f}% l'anno negli stessi mesi, "
-                    f"{abs(gap):.1f} punti {'in meno' if gap > 0 else 'in più'} della nostra strategia.")
-        if gap > 15:
-            verdict += (" Uno scarto così ampio da un fondo che applica la stessa idea fa pensare che il test "
-                        "sia ancora gonfiato.")
+            color = RED
+            parts.append("La strategia non batte in modo stabile la media dei titoli e l'ETF sull'indice: "
+                         "conviene l'ETF.")
+        mom_row = rows.get(MOMENTUM_ETF)
+        if mom_row and mom_row["all"]["annuo"] is not None:
+            gap = total["annuo"] - mom_row["all"]["annuo"]
+            parts.append(f"L'ETF che applica la stessa idea, «{MOMENTUM_ETF}», ha fatto "
+                         f"{mom_row['all']['annuo']:+.1f}% l'anno: la strategia ha reso {abs(gap):.1f} punti "
+                         f"{'in più' if gap >= 0 else 'in meno'}.")
+            if gap > 15:
+                parts.append("Uno scarto così ampio fa pensare che il test sia ancora gonfiato.")
+        verdict = " ".join(parts)
     st.markdown(f"<div class='ios-callout' style='border-left-color:{color}'>{esc(verdict)}</div>",
                 unsafe_allow_html=True)
     if mom.get("sp_note"):
@@ -1136,7 +1151,7 @@ if view == "Backtest":
                 st.session_state["mom"] = {"report": momentum_report(result), "holdings": result["holdings"],
                                            "n_tickers": len(hists), "issues": result.get("issues", {}),
                                            "top": result.get("top", pd.DataFrame()), "sp_note": sp_note,
-                                           "europe": bool(bt_eu)}
+                                           "europe": bool(bt_eu), "us": bool(bt_us)}
             elif mode == "Laboratorio regole":
                 lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
                               years=bt_years, step_days=bt_step, on_progress=step)

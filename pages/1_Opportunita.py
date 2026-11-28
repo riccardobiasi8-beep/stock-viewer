@@ -14,6 +14,7 @@ import yfinance as yf
 
 from backtest import (LAB_VARIANTS, breakdown, lab_report, regime_frame, run_backtest, run_lab,
                       score_bucket, summarize)
+from momentum import MOMENTUM_VARIANTS, momentum_report, run_momentum
 from data_sources import enrich_info, fundamentals_from_statements
 from swing_model import (FUND_REASON, HORIZON_MAX_DAYS, MIN_RR, WEIGHTS, analyze, canonical_sector,
                          guess_currency, looks_like_fund,
@@ -818,6 +819,80 @@ def render_backtest(bt: dict):
              "il regime fiscale del tuo conto). Fondamentali e sentiment non sono verificabili sul passato.")
 
 
+def render_momentum(mom: dict):
+    rep = mom["report"]
+    if not rep["rows"]:
+        st.info("Storico insufficiente per il test del momentum: servono almeno 4 anni di prezzi.")
+        return
+    rows = {r["name"]: r for r in rep["rows"]}
+    split = pd.Timestamp(rep["split"]).strftime("%m/%Y")
+    section("Risultati del momentum",
+            f"{mom['n_tickers']} titoli · {rep['n_months']} ribilanciamenti mensili · "
+            f"prova: fino a {split} · verifica: da {split} in poi")
+
+    strategies = [v["name"] for v in MOMENTUM_VARIANTS]
+    candidates = [n for n in strategies if rows[n]["a"]["vs"] is not None]
+    best = max(candidates, key=lambda n: rows[n]["a"]["vs"]) if candidates else None
+    if best is None:
+        verdict, color = "Dati insufficienti per un confronto.", ORANGE
+    else:
+        a, b, total = rows[best]["a"]["vs"], rows[best]["b"]["vs"], rows[best]["all"]
+        if a > 0 and b > 0:
+            verdict, color = (f"«{best}» batte la media dei titoli sia nel periodo di prova ({a:+.1f} punti l'anno) "
+                              f"sia nella verifica ({b:+.1f}). Sull'intero periodo: {total['annuo']:+.1f}% l'anno "
+                              f"lordo, {total['annuo_netto']:+.1f}% netto. È un risultato da prendere sul serio."), GREEN
+        elif a > 0:
+            verdict, color = (f"«{best}» batte la media nel periodo di prova ({a:+.1f} punti l'anno) ma non nella "
+                              f"verifica ({b:+.1f}): il vantaggio non è stabile."), ORANGE
+        else:
+            verdict, color = (f"Nessuna variante batte la media dei titoli nel periodo di prova: la migliore, «{best}», "
+                              f"fa {a:+.1f} punti l'anno. Su questi titoli e in questi anni il momentum non ha funzionato."), RED
+    st.markdown(f"<div class='ios-callout' style='border-left-color:{color}'>{esc(verdict)}</div>",
+                unsafe_allow_html=True)
+
+    table = pd.DataFrame([{
+        "Strategia": ("★ " if r["name"] == best else "") + r["name"],
+        "Annuo": r["all"]["annuo"], "Annuo netto": r["all"]["annuo_netto"],
+        "Prova": r["a"]["vs"] if r["name"] in strategies else None,
+        "Verifica": r["b"]["vs"] if r["name"] in strategies else None,
+        "Peggior calo": r["all"]["peggior_calo"],
+        "Mesi meglio": r["all"]["mesi_meglio"] if r["name"] in strategies else None,
+    } for r in rep["rows"]])
+    pct1 = lambda v: f"{v:+.1f}%"
+    pts = lambda v: f"{v:+.1f}"
+    sign_color = lambda v: GREEN if v > 0 else RED
+    html_table(table, formats={"Annuo": pct1, "Annuo netto": pct1, "Prova": pts, "Verifica": pts,
+                               "Peggior calo": lambda v: f"{v:.1f}%", "Mesi meglio": lambda v: f"{v:.0f}%"},
+               colors={"Prova": sign_color, "Verifica": sign_color})
+    footnote("Annuo = rendimento medio annuo dopo i costi di compravendita; netto = dopo l'imposta del 26% sul "
+             "guadagno complessivo. Prova e Verifica = punti l'anno in più o in meno rispetto alla media dell'elenco "
+             "nei due periodi. Peggior calo = la perdita più grande dal massimo precedente. Mesi meglio = mesi in cui "
+             "la strategia ha battuto la media.")
+
+    section("10.000 € investiti", "Andamento del capitale, prima delle tasse")
+    curves = rep["curves"]
+    palette = {strategies[0]: BLUE, strategies[1]: GREEN, strategies[2]: ORANGE}
+    fig = go.Figure()
+    for name in curves.columns:
+        fig.add_trace(go.Scatter(x=curves.index, y=curves[name], mode="lines", name=name,
+                                 line=dict(color=palette.get(name, LABEL3),
+                                           width=2.5 if name in palette else 2,
+                                           dash=None if name in palette else "dot")))
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=300,
+                      margin=dict(l=0, r=0, t=6, b=0), font=dict(color=LABEL2),
+                      legend=dict(orientation="h", y=-0.15), xaxis=dict(showgrid=False),
+                      yaxis=dict(gridcolor=SEPARATOR, tickprefix="€ ", side="right"))
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+    if best and mom["holdings"].get(best):
+        date, picks = mom["holdings"][best][-1]
+        section(f"I titoli di «{best}» all'ultimo ribilanciamento",
+                f"{pd.Timestamp(date).strftime('%d/%m/%Y')} · solo a scopo di studio: valgono se il test sopra è verde")
+        list_rows([(t, "", BLUE) for t in picks])
+    footnote("Limiti: gli elenchi dei titoli sono quelli di oggi, quindi mancano le società fallite o uscite dagli "
+             "indici nel frattempo: per il momentum il risultato è un po' ottimistico. Rendimenti in valuta locale.")
+
+
 def render_lab(lab: dict):
     rep = lab["report"]
     rows = {r["name"]: r for r in rep["rows"]}
@@ -884,7 +959,11 @@ if view == "Backtest":
     with st.container(border=True, key="bt_box"):
         footnote("Il modello rigioca le sue regole sul passato, con i soli dati disponibili in ogni data, e segue "
                  "ogni operazione fino a target, stop o uscita a tempo.")
-        mode = segmented("Tipo", ["Modello attuale", "Laboratorio regole"], "Modello attuale", "bt_mode")
+        mode = segmented("Tipo", ["Modello attuale", "Laboratorio regole", "Momentum"], "Modello attuale", "bt_mode")
+        if mode == "Momentum":
+            footnote("Strategia diversa: ogni mese compra i titoli saliti di più negli ultimi 12 mesi (escluso "
+                     "l'ultimo) e li tiene fino al mese dopo. Si confronta con la media di tutti i titoli "
+                     "dell'elenco; la variante migliore si sceglie sui primi 18 mesi e si verifica sugli ultimi 18.")
         if mode == "Laboratorio regole":
             footnote("Prova " + str(len(LAB_VARIANTS)) + " versioni delle regole sugli stessi titoli e nelle stesse "
                      "date. La migliore si sceglie sui primi 18 mesi e si verifica sugli ultimi 18, che nella "
@@ -892,16 +971,22 @@ if view == "Backtest":
         bt_eu, bt_us, bt_approx = market_picker("bt", ["Milano"], [])
         c1, c2 = st.columns(2)
         with c1:
-            if mode == "Laboratorio regole":
+            if mode in ("Laboratorio regole", "Momentum"):
                 period = "3 anni"
                 st.markdown("<div class='ios-footnote' style='margin-top:26px'>Periodo: ultimi 3 anni</div>",
                             unsafe_allow_html=True)
             else:
                 period = segmented("Periodo", ["1 anno", "2 anni", "3 anni"], "2 anni", "bt_period")
         with c2:
-            frequency = segmented("Controlli", ["Ogni mese", "Ogni 2 settimane"], "Ogni mese", "bt_freq")
+            if mode == "Momentum":
+                frequency = "Ogni mese"
+                st.markdown("<div class='ios-footnote' style='margin-top:26px'>Ribilanciamento: ogni mese</div>",
+                            unsafe_allow_html=True)
+            else:
+                frequency = segmented("Controlli", ["Ogni mese", "Ogni 2 settimane"], "Ogni mese", "bt_freq")
         footnote(f"Circa {bt_approx} titoli" + (" · può richiedere diversi minuti" if bt_approx > 300 else ""))
-        run_bt = st.button("Avvia laboratorio" if mode == "Laboratorio regole" else "Avvia backtest",
+        run_bt = st.button({"Laboratorio regole": "Avvia laboratorio", "Momentum": "Prova il momentum"}.get(
+                               mode, "Avvia backtest"),
                            type="primary", key="bt_run", width="stretch", disabled=not (bt_eu or bt_us))
 
     if run_bt:
@@ -941,7 +1026,12 @@ if view == "Backtest":
                              if h is not None and not h.empty and h["Close"].dropna().shape[0] >= 221}
 
             step = lambda k, n: progress.progress(0.5 + 0.5 * k / n, text=f"Simulo le operazioni: {k} di {n} titoli")
-            if mode == "Laboratorio regole":
+            if mode == "Momentum":
+                result = run_momentum(hists, market_of, market_states, years=bt_years, on_progress=lambda k, n:
+                                      progress.progress(0.5 + 0.5 * k / n, text=f"Simulo i ribilanciamenti: {k} di {n} mesi"))
+                st.session_state["mom"] = {"report": momentum_report(result), "holdings": result["holdings"],
+                                           "n_tickers": len(hists)}
+            elif mode == "Laboratorio regole":
                 lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
                               years=bt_years, step_days=bt_step, on_progress=step)
                 st.session_state["lab"] = {"report": lab_report(lab), "n_tickers": len(hists)}
@@ -953,7 +1043,10 @@ if view == "Backtest":
                                           "n_tickers": len(hists),
                                           "sector_coverage": sum(1 for t in hists if sector_of.get(t) in sector_states)}
             progress.empty()
-    if mode == "Laboratorio regole":
+    if mode == "Momentum":
+        if st.session_state.get("mom"):
+            render_momentum(st.session_state["mom"])
+    elif mode == "Laboratorio regole":
         if st.session_state.get("lab"):
             render_lab(st.session_state["lab"])
     elif st.session_state.get("bt"):

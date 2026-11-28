@@ -285,7 +285,7 @@ def html_table(df: pd.DataFrame, formats: dict | None = None, colors: dict | Non
         cells = ""
         for c in data.columns:
             v = row[c]
-            text = formats[c](v) if c in formats else ("—" if pd.isna(v) else v)
+            text = "—" if pd.isna(v) else (formats[c](v) if c in formats else v)
             style = f" style='color:{colors[c](v)}'" if c in colors and not pd.isna(v) else ""
             cells += f"<td{style}>{esc(text)}</td>"
         body += f"<tr>{cells}</tr>"

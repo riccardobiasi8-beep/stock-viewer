@@ -14,6 +14,7 @@ import yfinance as yf
 
 from backtest import (LAB_VARIANTS, breakdown, lab_report, regime_frame, run_backtest, run_lab,
                       score_bucket, summarize)
+from sentinella import (SENTINELLA_HISTORY_YEARS, compare_verdict, run_sentinella, strategy_stats)
 from momentum import (INDEX_ETF, MIN_EDGE, MOMENTUM_ETF, MOMENTUM_VARIANTS, REFERENCE_ETFS,
                       momentum_report, run_momentum)
 from data_sources import enrich_info, fundamentals_from_statements
@@ -1035,11 +1036,97 @@ def render_lab(lab: dict):
     list_rows([(v["name"], v["note"], None) for v in LAB_VARIANTS])
 
 
+COMPARE_NAMES = ("Stock Viewer", "Sentinella")
+
+
+def render_compare(cmp: dict):
+    stats = {name: strategy_stats(cmp["trades"][name]) for name in COMPARE_NAMES}
+    section("Stock Viewer contro Sentinella",
+            f"{cmp['n_tickers']} titoli · {cmp['years']} anni · stesse date di controllo e stessi titoli")
+    verdict, tone = compare_verdict(stats)
+    color = {"green": GREEN, "orange": ORANGE, "red": RED}[tone]
+    st.markdown(f"<div class='ios-callout' style='border-left-color:{color}'>{esc(verdict)}</div>",
+                unsafe_allow_html=True)
+
+    rows = []
+    for name in COMPARE_NAMES:
+        s = stats[name]
+        if not s.get("n"):
+            rows.append({"Strategia": name, "Operazioni": 0})
+            continue
+        rows.append({"Strategia": name, "Operazioni": s["n"], "Ancora aperte": s["aperte"],
+                     "In guadagno": s["win"], "Al target": s["target"],
+                     "Media per operazione": s["media_lorda"], "Indice stessi giorni": s["indice"],
+                     "Extra per operazione": s["extra"], "Durata media": s["giorni"],
+                     "Annuo": s["annuo"], "Extra all'anno": s["extra_annuo"], "Peggiore": s["peggiore"]})
+    signed = lambda v: f"{v:+.1f}%"
+    pts = lambda v: f"{v:+.1f}"
+    pct0 = lambda v: f"{v:.0f}%"
+    sign_color = lambda v: GREEN if v > 0 else RED
+    html_table(pd.DataFrame(rows),
+               formats={"Operazioni": lambda v: f"{v:.0f}", "Ancora aperte": lambda v: f"{v:.0f}",
+                        "In guadagno": pct0, "Al target": pct0, "Media per operazione": signed,
+                        "Indice stessi giorni": signed, "Extra per operazione": pts,
+                        "Durata media": lambda v: f"{v:.0f} sedute", "Annuo": signed,
+                        "Extra all'anno": pts, "Peggiore": signed},
+               colors={"Media per operazione": sign_color, "Extra per operazione": sign_color,
+                       "Annuo": sign_color, "Extra all'anno": sign_color})
+    footnote("Rendimenti lordi dopo i costi di compravendita (0,15% per lato), prima delle tasse. Le operazioni "
+             "ancora aperte sono valutate all'ultimo prezzo. «Extra per operazione» = punti in più (o in meno) "
+             "dell'indice negli stessi giorni. «Annuo» ed «Extra all'anno» dividono il risultato per il tempo "
+             "investito: è il confronto più giusto tra una strategia da pochi mesi e una da anni.")
+
+    curves = go.Figure()
+    palette = {"Stock Viewer": BLUE, "Sentinella": ORANGE}
+    for name in COMPARE_NAMES:
+        t = cmp["trades"][name]
+        if t is None or t.empty:
+            continue
+        c = t.sort_values("exit_date").set_index("exit_date")["excess_pct"].dropna().cumsum()
+        curves.add_trace(go.Scatter(x=c.index, y=c.values, mode="lines", name=name,
+                                    line=dict(color=palette[name], width=2.5)))
+    section("Extra cumulato rispetto all'indice", "Somma dei punti guadagnati in più dell'indice, operazione per operazione")
+    curves.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=280,
+                         margin=dict(l=0, r=0, t=6, b=0), font=dict(color=LABEL2),
+                         legend=dict(orientation="h", y=-0.15), xaxis=dict(showgrid=False),
+                         yaxis=dict(gridcolor=SEPARATOR, side="right"))
+    st.plotly_chart(curves, width="stretch", config={"displayModeBar": False})
+
+    sent = cmp["trades"]["Sentinella"]
+    if sent is not None and not sent.empty:
+        section("Come escono le operazioni della Sentinella")
+        out = sent.groupby("outcome").agg(Operazioni=("gross_pct", "size"), Media=("gross_pct", "mean"),
+                                          Giorni=("days", "mean"))
+        out.index.name = "Uscita"
+        html_table(out, index=True, formats={"Operazioni": lambda v: f"{v:.0f}", "Media": signed,
+                                             "Giorni": lambda v: f"{v:.0f}"},
+                   colors={"Media": sign_color})
+        with st.expander("Tutte le operazioni della Sentinella"):
+            view_df = sent.copy()
+            for col in ("signal_date", "fill_date", "exit_date"):
+                view_df[col] = pd.to_datetime(view_df[col]).dt.strftime("%d/%m/%Y")
+            st.dataframe(view_df[["ticker", "signal_date", "fill_date", "exit_date", "outcome", "fill_price",
+                                  "exit_price", "gross_pct", "excess_pct", "days", "distance_low_pct",
+                                  "drop_1y_pct"]].round(2), hide_index=True, width="stretch")
+    footnote("Cosa si verifica della Sentinella: titoli entro il 20% dal minimo a 5 anni e più bassi di 12 mesi fa, "
+             "con inversione avviata (sopra la media a 50 giorni in salita); uscita a +50% o alla rottura del "
+             "minimo delle ultime 60 sedute con volume ≥ 1,5× la media a 3 mesi; al massimo 3 anni. "
+             "Non verificabili sul passato: fondamentali, notizie e consenso degli analisti per la Sentinella, "
+             "fondamentali e sentiment per Stock Viewer. Limite importante: gli elenchi dei titoli sono quelli di "
+             "oggi, quindi mancano le società fallite o uscite dagli indici. Per una strategia che compra titoli "
+             "in forte calo questo gonfia il risultato più che per Stock Viewer.")
+
+
 if view == "Backtest":
     with st.container(border=True, key="bt_box"):
         footnote("Il modello rigioca le sue regole sul passato, con i soli dati disponibili in ogni data, e segue "
                  "ogni operazione fino a target, stop o uscita a tempo.")
-        mode = segmented("Tipo", ["Modello attuale", "Laboratorio regole", "Momentum"], "Modello attuale", "bt_mode")
+        mode = segmented("Tipo", ["Modello attuale", "Laboratorio regole", "Momentum", "Confronto Sentinella"],
+                         "Modello attuale", "bt_mode")
+        if mode == "Confronto Sentinella":
+            footnote("Mette a confronto il modello con la strategia «Sentinella Mercati»: titoli solidi vicino ai "
+                     "minimi a 5 anni, con inversione avviata, obiettivo +50%. Stessi titoli e stesse date; "
+                     "servono 5 anni di prezzi in più per il minimo di riferimento, quindi il download è più lungo.")
         if mode == "Momentum":
             footnote("Strategia diversa: ogni mese compra i titoli saliti di più negli ultimi 12 mesi (escluso "
                      "l'ultimo) e li tiene fino al mese dopo. Si confronta con la media di tutti i titoli "
@@ -1051,7 +1138,7 @@ if view == "Backtest":
         bt_eu, bt_us, bt_approx = market_picker("bt", ["Milano"], [])
         c1, c2 = st.columns(2)
         with c1:
-            if mode in ("Laboratorio regole", "Momentum"):
+            if mode in ("Laboratorio regole", "Momentum", "Confronto Sentinella"):
                 period = segmented("Periodo", ["3 anni", "5 anni", "10 anni"], "3 anni", "bt_period_long")
             else:
                 period = segmented("Periodo", ["1 anno", "3 anni", "5 anni", "10 anni"], "3 anni", "bt_period_all")
@@ -1062,18 +1149,20 @@ if view == "Backtest":
                             unsafe_allow_html=True)
             else:
                 frequency = segmented("Controlli", ["Ogni mese", "Ogni 2 settimane"], "Ogni mese", "bt_freq")
-        long_test = period in ("5 anni", "10 anni")
+        long_test = period in ("5 anni", "10 anni") or mode == "Confronto Sentinella"
         footnote(f"Circa {bt_approx} titoli" + (" · può richiedere diversi minuti" if bt_approx > 300 or long_test else "")
                  + (" · con 10 anni e tutti i mercati l'app potrebbe esaurire la memoria: in quel caso prova "
                     "un mercato alla volta" if period == "10 anni" and bt_approx > 600 else ""))
-        run_bt = st.button({"Laboratorio regole": "Avvia laboratorio", "Momentum": "Prova il momentum"}.get(
+        run_bt = st.button({"Laboratorio regole": "Avvia laboratorio", "Momentum": "Prova il momentum",
+                            "Confronto Sentinella": "Confronta le strategie"}.get(
                                mode, "Avvia backtest"),
                            type="primary", key="bt_run", width="stretch", disabled=not (bt_eu or bt_us))
 
     if run_bt:
         bt_years = int(period.split()[0])
         # storico da scaricare: il periodo del test più circa un anno per gli indicatori iniziali
-        dl_start = (pd.Timestamp.today() - pd.DateOffset(years=bt_years + 2)).strftime("%Y-%m-%d")
+        extra_years = SENTINELLA_HISTORY_YEARS if mode == "Confronto Sentinella" else 0
+        dl_start = (pd.Timestamp.today() - pd.DateOffset(years=bt_years + 2 + extra_years)).strftime("%Y-%m-%d")
         bt_step = 21 if frequency == "Ogni mese" else 10
         tickers, raw_sectors = [], {}
         for name in bt_eu:
@@ -1156,6 +1245,16 @@ if view == "Backtest":
                                            "n_tickers": len(hists), "issues": result.get("issues", {}),
                                            "top": result.get("top", pd.DataFrame()), "sp_note": sp_note,
                                            "europe": bool(bt_eu), "us": bool(bt_us)}
+            elif mode == "Confronto Sentinella":
+                half = lambda k, n, off, label: progress.progress(0.5 + 0.25 * off + 0.25 * k / n,
+                                                                  text=f"{label}: {k} di {n} titoli")
+                sv_trades, _ = run_backtest(hists, market_of, sector_of, market_states, sector_states,
+                                            years=bt_years, step_days=bt_step,
+                                            on_progress=lambda k, n: half(k, n, 0, "Stock Viewer"))
+                se_trades, _ = run_sentinella(hists, market_of, market_states, years=bt_years, step_days=bt_step,
+                                              on_progress=lambda k, n: half(k, n, 1, "Sentinella"))
+                st.session_state["cmp"] = {"trades": {"Stock Viewer": sv_trades, "Sentinella": se_trades},
+                                           "years": bt_years, "n_tickers": len(hists)}
             elif mode == "Laboratorio regole":
                 lab = run_lab(hists, market_of, sector_of, market_states, sector_states,
                               years=bt_years, step_days=bt_step, on_progress=step)
@@ -1171,6 +1270,9 @@ if view == "Backtest":
     if mode == "Momentum":
         if st.session_state.get("mom"):
             render_momentum(st.session_state["mom"])
+    elif mode == "Confronto Sentinella":
+        if st.session_state.get("cmp"):
+            render_compare(st.session_state["cmp"])
     elif mode == "Laboratorio regole":
         if st.session_state.get("lab"):
             render_lab(st.session_state["lab"])
